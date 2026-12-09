@@ -1305,11 +1305,12 @@ def phase_barrier(store, phase_idx, ranks, world_rank, timeout):
 FAULT_STEPS = ("before", "dispatch", "combine", "stream")
 
 
-def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
+def run_fault(case, graph, phase_idx, phase, victim, step, store, timeout, record):
     """
     Dispatch/combine pairs in which `victim` exits: before a pair, once its dispatch or combine waits at the entry
     barrier (the survivors launch that kernel after the exit), or at a seeded random time while all ranks run pairs
-    back to back (`stream`, compact and expanded layouts in turn). Survivors must mark only the victim, then recover.
+    back to back (`stream`: graph replays, compact, and eager expanded pairs in turn, keeping the GPUs busy).
+    Survivors must mark only the victim, then recover.
     """
     buffer, me = case.buffer, case.buffer.world_rank
     topk_idx, topk_weights = case.routing(phase_idx, me, phase)
@@ -1345,7 +1346,8 @@ def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
             store.set(f"phase/{phase_idx}/complete/{me}", json.dumps(record))
             threading.Timer(random.Random(f"{phase_idx}/{victim}").uniform(0.2, 1), os._exit, (0,)).start()
         for i in range(2000):
-            combine(*dispatch(do_expand=i % 2 == 1))
+            graph.graph.replay()
+            combine(*dispatch(do_expand=True))
             if me == victim or i % 4 != 3:
                 continue
             buffer.query_mask_buffer(mask)
@@ -1451,7 +1453,7 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
                 location, graph_capture_phase=start_phase, graph_id=id(graph.graph)
             )
         if phase_idx in faults:
-            run_fault(case, phase_idx, phase, *faults[phase_idx], store, timeout, record)
+            run_fault(case, graph, phase_idx, phase, *faults[phase_idx], store, timeout, record)
             store.set(f"phase/{phase_idx}/complete/{world_rank}", json.dumps(record))
             continue
 
