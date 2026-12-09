@@ -1308,34 +1308,16 @@ FAULT_STEPS = ("before", "dispatch", "combine", "stream")
 def run_fault(case, graph, phase_idx, phase, victim, step, store, timeout, record):
     """
     Dispatch/combine pairs in which `victim` exits: before a pair, once its dispatch or combine waits at the entry
-    barrier (the survivors launch that kernel after the exit), or at a seeded random time while all ranks run pairs
-    back to back (`stream`: graph replays, compact, and eager expanded pairs in turn, keeping the GPUs busy).
-    Survivors must mark only the victim, then recover.
+    barrier (the survivors launch that kernel after the exit), or at a seeded random time while all ranks replay the
+    captured graph back to back (`stream`: no host gaps, so it stops inside a kernel). Survivors must mark only the
+    victim, then recover.
     """
     buffer, me = case.buffer, case.buffer.world_rank
-    topk_idx, topk_weights = case.routing(phase_idx, me, phase)
     mask = torch.zeros(case.max_so * case.max_su, dtype=torch.int, device="cuda")
-    zeros = {}
 
-    def dispatch(do_expand=False):
-        recv_x, _, _, handle, _ = buffer.dispatch(
-            x=case.payload(case.payload_indices(me)),
-            topk_idx=topk_idx,
-            topk_weights=topk_weights,
-            do_expand=do_expand,
-            **case.dispatch_kwargs(do_cpu_sync=me != victim and step != "stream"),
-        )
-        return recv_x, handle
-
-    def combine(recv_x, handle):
-        rows = (recv_x[0] if isinstance(recv_x, tuple) else recv_x).shape[0]
-        if rows not in zeros:
-            zeros[rows] = torch.zeros(rows, case.hidden, dtype=torch.bfloat16, device="cuda")
-        buffer.combine(x=zeros[rows], handle=handle)
-
-    def exit_victim(delay=1.0):
+    def exit_victim():
         store.set(f"phase/{phase_idx}/complete/{me}", json.dumps(record))
-        time.sleep(delay)  # Launched kernels run, or wait for the survivors at an entry barrier
+        time.sleep(1)  # A launched kernel reaches its entry barrier and waits for the survivors
         os._exit(0)
 
     def await_victim_exit():
@@ -1345,10 +1327,9 @@ def run_fault(case, graph, phase_idx, phase, victim, step, store, timeout, recor
         if me == victim:
             store.set(f"phase/{phase_idx}/complete/{me}", json.dumps(record))
             threading.Timer(random.Random(f"{phase_idx}/{victim}").uniform(0.2, 1), os._exit, (0,)).start()
-        for i in range(2000):
+        for i in range(10000):
             graph.graph.replay()
-            combine(*dispatch(do_expand=True))
-            if me == victim or i % 4 != 3:
+            if me == victim or i % 8 != 7:
                 continue
             buffer.query_mask_buffer(mask)
             if mask.any():
@@ -1360,12 +1341,19 @@ def run_fault(case, graph, phase_idx, phase, victim, step, store, timeout, recor
             exit_victim()
         if me != victim and step in ("before", "dispatch"):
             await_victim_exit()
-        recv_x, handle = dispatch()
+        topk_idx, topk_weights = case.routing(phase_idx, me, phase)
+        _, _, _, handle, _ = buffer.dispatch(
+            x=case.payload(case.payload_indices(me)),
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            **case.dispatch_kwargs(do_cpu_sync=me != victim),
+        )
         if me == victim and step == "dispatch":
             exit_victim()
         if me != victim and step == "combine":
             await_victim_exit()
-        combine(recv_x, handle)
+        rows = handle.recv_src_metadata.shape[0]
+        buffer.combine(x=torch.zeros(rows, case.hidden, dtype=torch.bfloat16, device="cuda"), handle=handle)
         if me == victim:
             exit_victim()
 
