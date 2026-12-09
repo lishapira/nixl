@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import tempfile
+import time
 from datetime import timedelta
 from itertools import count
 from pathlib import Path
@@ -1299,6 +1300,66 @@ def phase_barrier(store, phase_idx, ranks, world_rank, timeout):
     return barrier
 
 
+FAULT_STEPS = ("before", "dispatch", "combine")
+
+
+def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
+    """
+    One dispatch/combine pair in which `victim` exits: before the pair, or once its dispatch or combine waits at the
+    entry barrier, the survivors launching that kernel after the exit. Survivors must mark only the victim, then recover.
+    """
+    buffer, me = case.buffer, case.buffer.world_rank
+
+    def exit_victim():
+        store.set(f"phase/{phase_idx}/complete/{me}", json.dumps(record))
+        time.sleep(1)  # A launched kernel reaches its entry barrier and waits for the survivors
+        os._exit(0)
+
+    def await_victim_exit():
+        store.wait([f"phase/{phase_idx}/exit/{victim}"], timeout)
+
+    if me == victim and step == "before":
+        exit_victim()
+    if me != victim and step in ("before", "dispatch"):
+        await_victim_exit()
+    topk_idx, topk_weights = case.routing(phase_idx, me, phase)
+    _, _, _, handle, _ = buffer.dispatch(
+        x=case.payload(case.payload_indices(me)),
+        topk_idx=topk_idx,
+        topk_weights=topk_weights,
+        **case.dispatch_kwargs(do_cpu_sync=me != victim),
+    )
+    if me == victim and step == "dispatch":
+        exit_victim()
+    if me != victim and step == "combine":
+        await_victim_exit()
+    rows = handle.recv_src_metadata.shape[0]
+    buffer.combine(x=torch.zeros(rows, case.hidden, dtype=torch.bfloat16, device="cuda"), handle=handle)
+    if me == victim:
+        exit_victim()
+
+    mask = torch.zeros(case.max_so * case.max_su, dtype=torch.int, device="cuda")
+    buffer.query_mask_buffer(mask)
+    marked = mask.nonzero().flatten().tolist()
+    assert marked == [victim], f"Rank {me} marked {marked} after rank {victim} exited ({step})"
+    survivors = sorted(set(phase) - {victim})
+    barrier = phase_barrier(store, f"{phase_idx}/fault", survivors, me, timeout)
+    barrier()
+    buffer.clean_mask_buffer()
+    buffer.query_mask_buffer(mask)
+    assert not mask.any(), f"Rank {me} kept fault marks after cleaning"
+    barrier()
+    buffer.set_active_ranks(survivors)
+    buffer.barrier()
+    buffer.disconnect_ranks([victim])
+    if me == min(survivors):
+        print(
+            f" > [rank={me} phase={phase_idx}] rank {victim} exited ({step}): "
+            f"survivors {survivors} marked only it, cleaned and reactivated",
+            flush=True,
+        )
+
+
 def worker_location(local_rank):
     return dict(
         host_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
@@ -1319,6 +1380,7 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
     graph = None
     capture_phase_of = {}
     perf_phases = {int(p) for p in args.perf_phases.split(",") if p.strip()}
+    faults = {p: (rank, step) for p, rank, step in json.loads(args.fault or "[]")}
 
     for phase_idx, phase in enumerate(plan):
         # Rejoining ranks have new processes and capture again. A later joiner
@@ -1360,6 +1422,10 @@ def run_worker(local_rank, world_rank, start_phase, plan, max_so, max_su, args):
             record.update(
                 location, graph_capture_phase=start_phase, graph_id=id(graph.graph)
             )
+        if phase_idx in faults:
+            run_fault(case, phase_idx, phase, *faults[phase_idx], store, timeout, record)
+            store.set(f"phase/{phase_idx}/complete/{world_rank}", json.dumps(record))
+            continue
 
         next_members = set(plan[phase_idx + 1]) if phase_idx + 1 < len(plan) else set()
         leaving = members - next_members
@@ -1512,6 +1578,12 @@ def make_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--num-cpu-timeout-secs", type=int, default=100)
     parser.add_argument(
+        "--fault",
+        default="",
+        help="testing only: JSON list of [phase, world rank, step]; after the phase's checks the rank exits at step "
+        f"{'/'.join(FAULT_STEPS)} of one more pair, and the next phase lists the survivors (one NVLink domain)",
+    )
+    parser.add_argument(
         "--max-scaleup-ranks",
         type=int,
         default=0,
@@ -1582,6 +1654,14 @@ if __name__ == "__main__":
         not 0 <= int(p) < len(plan) for p in args.perf_phases.split(",") if p.strip()
     ):
         parser.error("--perf-phases names a phase outside the plan")
+    for p, rank, step in json.loads(args.fault or "[]"):
+        if not (
+            0 <= p < len(plan) - 1
+            and rank in plan[p]
+            and set(plan[p + 1]) == set(plan[p]) - {rank}
+            and step in FAULT_STEPS
+        ):
+            parser.error("--fault needs a step in FAULT_STEPS and a rank of a phase whose next phase lists the survivors")
     if coordinator:
         store.set(
             "test-plan",

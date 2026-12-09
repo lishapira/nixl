@@ -43,11 +43,13 @@ struct WorkspaceLayout {
     static constexpr int64_t kNumPeerBarrierBytes = 2 * kNumPeerBarrierRowBytes;
     // Separate completion words: dispatch clears its counters; combine keeps watermarks for the reduction epilogue
     static constexpr int64_t kNumReadyAtomicBytes = static_cast<int64_t>(adaptive::kNumMaxChannels) * topology::kNumMaxScaleoutRanksCap * sizeof(int64_t);
+    // Fault marks: one word per world rank, set when a wait for that peer times out; the host clears them
+    static constexpr int64_t kNumPeerMaskBytes = topology::kNumMaxRanksCap * sizeof(int);
 
     static int64_t get_num_bytes() {
         return kNumNotifyReductionBytes + kNumScaleupCountBytes + kNumScaleupAtomicCounterBytes +
                kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
-               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + sizeof(profile::Header);
+               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + sizeof(profile::Header) + kNumPeerMaskBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -126,6 +128,10 @@ struct WorkspaceLayout {
 
     __forceinline__ __device__ __host__ profile::Header* get_profile_header() const {
         return math::advance_ptr<profile::Header>(get_combine_ready_atomic_buff(), kNumReadyAtomicBytes);
+    }
+
+    __forceinline__ __device__ __host__ int* get_peer_mask_ptr(int world_rank) const {
+        return math::advance_ptr<int>(get_profile_header(), sizeof(profile::Header)) + world_rank;
     }
 
 };

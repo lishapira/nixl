@@ -356,6 +356,29 @@ void buffer::barrier(bool use_comm_stream, bool with_cpu_sync) const {
         stream_wait(compute_stream, comm_stream);
 }
 
+void buffer::query_mask_buffer(const torch::Tensor& mask_status) const {
+    EP_HOST_ASSERT(mask_status.is_cuda() and mask_status.scalar_type() == torch::kInt and mask_status.is_contiguous() and
+                   mask_status.numel() >= max_num_ranks and "`mask_status` must be a contiguous CUDA int32 tensor covering the declared maximum world");
+    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(mask_status.data_ptr(), layout::WorkspaceLayout(workspace).get_peer_mask_ptr(0),
+                                       max_num_ranks * sizeof(int), cudaMemcpyDeviceToDevice, at::cuda::getCurrentCUDAStream()));
+}
+
+void buffer::clean_mask_buffer() {
+    EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
+                   "`clean_mask_buffer` inside CUDA-graph capture: clean outside capture");
+    // The survivors drained the faulty world and do this together: zero each pair's barrier words on both sides
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    const auto wl = layout::WorkspaceLayout(workspace);
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_mask_ptr(0), 0, max_num_ranks * sizeof(int), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_scaleup_rank_expert_count_ptr<true>(), 0, layout::WorkspaceLayout::kNumScaleupCountBytes, stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_scaleout_channel_signaled_tail_ptr(), 0, 2 * layout::WorkspaceLayout::kNumReadyAtomicBytes, stream));
+    for (const int wr: get_active_ranks()) {
+        CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_signal_ptr(wr), 0, sizeof(int64_t), stream));
+        CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_expected_ptr(wr), 0, sizeof(int64_t), stream));
+    }
+    stream_wait(comm_stream, stream);
+}
+
 torch::cuda::CUDAStream buffer::stream_control_prologue(const std::optional<EventHandle>& previous_event,
                                                         bool allocate_on_comm_stream,
                                                         c10::cuda::OptionalCUDAStreamGuard& stream_guard) const {
@@ -1049,6 +1072,8 @@ void register_apis(pybind11::module_& m) {
         .def("get_connected_ranks", &buffer::get_connected_ranks)
         .def("read_profile", &buffer::read_profile)
         .def("barrier", &buffer::barrier)
+        .def("query_mask_buffer", &buffer::query_mask_buffer)
+        .def("clean_mask_buffer", &buffer::clean_mask_buffer)
         .def("dispatch", &buffer::dispatch)
         .def("combine", &buffer::combine);
     m.def("calculate_elastic_buffer_size", &buffer::calculate_buffer_size);

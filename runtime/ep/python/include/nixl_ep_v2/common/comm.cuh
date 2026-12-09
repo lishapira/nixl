@@ -109,9 +109,11 @@ enum class Leg { kScaleup, kScaleout };
 // One leg of the per-peer barrier, run by the calling block: thread `t` arrives on peer position `t` of the leg (a scale-up
 // position of our domain, or a domain at our position) by incrementing the peer's arrival word for us, then
 // waits until our word for the peer reaches the same count. Masked peers are skipped; nothing is reset on a mask change (a connect restarts a pair's words, host side).
+// A peer that does not arrive in time gets a fault mark and is no longer waited for, but still gets our arrivals.
+// Returns whether a peer of the leg has a fault mark.
 template <int kNumThreads, int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks,
           bool kWaitForLocalCompletion = false>
-__device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& transport,
+__device__ __forceinline__ bool peer_barrier_leg_rt(const nixl::NIXLTransport& transport,
                                                     const layout::WorkspaceLayout& workspace,
                                                     const topology::EPTopology& topo,
                                                     Leg leg, int thread_idx) {
@@ -119,12 +121,16 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
     const int my_world_rank = transport.ctx.world_rank;
     const int num_ranks = scaleout_leg ? topo.num_scaleout_ranks : topo.num_scaleup_ranks;
     EP_STATIC_ASSERT(kNumMaxScaleupRanks <= kNumThreads and topology::kNumMaxScaleoutRanksCap <= kNumThreads, "Insufficient threads for one arrival per peer");
+    bool faulted = false;
     if (thread_idx < num_ranks) {
         const bool active = scaleout_leg ? topo.is_scaleout_active(thread_idx) : topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, thread_idx);
         const int world_rank = scaleout_leg ?
             topology::scaleout_peer<kNumMaxScaleupRanks>(topo, thread_idx) :
             topology::scaleup_peer<kNumMaxScaleupRanks>(topo, thread_idx);
         if (active and world_rank != my_world_rank) {
+            const auto mask_ptr = workspace.get_peer_mask_ptr(world_rank);
+            faulted = *mask_ptr != 0;
+
             // Expect one more arrival from the peer
             const auto expected_ptr = workspace.get_peer_barrier_expected_ptr(world_rank);
             const int64_t expected = *expected_ptr + 1;
@@ -137,29 +143,32 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
 
             // Wait for the peer's arrival
             const auto signal_ptr = workspace.get_peer_barrier_signal_ptr(world_rank);
-            timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
+            timeout_while<kNumTimeoutCycles>([&](bool is_last_check) {
                 const auto signal = ptx::ld_acquire_sys<int64_t>(signal_ptr);
-                if (signal >= expected)
+                if (signal >= expected or faulted)
                     return true;
                 if (is_last_check) {
                     printf("NIXL EP adaptive peer barrier timeout, tag: %d, leg: %s, scale-out: %d/%d, scale-up: %d/%d, "
                            "peer position: %d (world rank %d), signal: %lld, expected: %lld\n", kTag, scaleout_leg ? "scale-out" : "scale-up",
                            topo.scaleout_rank_idx, topo.num_scaleout_ranks, topo.scaleup_rank_idx, topo.num_scaleup_ranks, thread_idx, world_rank, static_cast<long long>(signal), static_cast<long long>(expected));
+                    *mask_ptr = 1;
+                    faulted = true;
                 }
-                return false;
+                return is_last_check;
             });
         }
     }
-    __syncthreads();
+    return __syncthreads_or(faulted);
 }
 
 // All launched blocks synchronize; SM 0 barriers over NVLink and SM 1 over rail peers when both legs are needed.
 // Each receiver consumes dispatch records/counts and combine rows (including its stream-ordered epilogue)
 // before the next entry barrier, which permits sender-buffer reuse without local RDMA completion waits.
 // Retiring peers additionally requires the standalone barrier to drain every RDMA channel.
+// Returns whether the block's leg found a peer with a fault mark (false for blocks without a leg).
 template <int kNumThreads, int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks,
           bool kFlushStores = true, bool kSyncAtStart = true, bool kSyncAtEnd = true>
-__device__ __forceinline__ void gpu_barrier_rt(const nixl::NIXLDeviceContext& ctx,
+__device__ __forceinline__ bool gpu_barrier_rt(const nixl::NIXLDeviceContext& ctx,
                                                const layout::WorkspaceLayout& workspace,
                                                const topology::EPTopology& topo,
                                                int sm_idx, int thread_idx,
@@ -183,8 +192,9 @@ __device__ __forceinline__ void gpu_barrier_rt(const nixl::NIXLDeviceContext& ct
 
     // Barrier arrivals go on channel 0
     const nixl::NIXLTransport barrier_transport(ctx, 0);
+    bool faulted = false;
     const auto leg = [&](Leg which) {
-        peer_barrier_leg_rt<kNumThreads, kNumTimeoutCycles, kTag, kNumMaxScaleupRanks>(
+        faulted = peer_barrier_leg_rt<kNumThreads, kNumTimeoutCycles, kTag, kNumMaxScaleupRanks>(
             barrier_transport, workspace, topo, which, thread_idx);
     };
     if (do_scaleup and do_scaleout) {
@@ -201,6 +211,7 @@ __device__ __forceinline__ void gpu_barrier_rt(const nixl::NIXLDeviceContext& ct
     // All the SMs should wait
     if constexpr (kSyncAtEnd)
         cooperative_groups::this_grid().sync();
+    return faulted;
 }
 
 }  // namespace nixl::runtime::ep::elastic::comm

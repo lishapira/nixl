@@ -81,6 +81,13 @@ public:
 
     void barrier(bool use_comm_stream, bool with_cpu_sync) const;
 
+    // ---- Faults ----
+    // `mask_status[r]` is 1 if a wait for world rank `r` timed out; copied on the current stream
+    void query_mask_buffer(const torch::Tensor& mask_status) const;
+
+    // Clear the fault marks, the peer count and readiness words, and the barrier words of the committed active ranks
+    void clean_mask_buffer();
+
     torch::cuda::CUDAStream stream_control_prologue(const std::optional<EventHandle>& previous_event,
                                                     bool allocate_on_comm_stream,
                                                     c10::cuda::OptionalCUDAStreamGuard& stream_guard) const;

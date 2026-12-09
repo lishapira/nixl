@@ -492,6 +492,24 @@ class ElasticBuffer:
         """
         self.runtime.barrier(use_comm_stream, with_cpu_sync)
 
+    def query_mask_buffer(self, mask_status: torch.Tensor) -> None:
+        """
+        Copy the fault marks into `mask_status` on the current stream: entry `r` is 1 if a wait for world rank `r` timed out.
+        A marked peer is no longer waited for and its data counts as zero tokens; results of the faulty step are undefined.
+
+        Arguments:
+            mask_status: a contiguous CUDA `torch.int` tensor with at least the declared maximum world's ranks.
+        """
+        self.runtime.query_mask_buffer(mask_status)
+
+    def clean_mask_buffer(self) -> None:
+        """
+        Clear the fault marks and the control words a fault can leave behind (peer counts, readiness words and the
+        barrier words of the committed active ranks). Every survivor calls it after draining the faulty world and a host
+        rendezvous, and completes another host rendezvous before the next launch; then `set_active_ranks(survivors)` and `barrier()`.
+        """
+        self.runtime.clean_mask_buffer()
+
     @staticmethod
     def capture() -> EventHandle:
         """Capture a CUDA event on the current stream."""

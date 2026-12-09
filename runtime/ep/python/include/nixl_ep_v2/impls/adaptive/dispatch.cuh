@@ -117,7 +117,7 @@ adaptive_dispatch_impl(
         sm_idx, channel_in_sm_idx, ctx.num_channels, warp_idx < kNumNotifyWarps));
 
     // Global parallel barriers for scale-out subteam and scale-up subteam
-    comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
+    const bool peer_faulted = comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag0, kNumMaxScaleupRanks, false, false, true>(
         ctx, workspace_layout, topo, sm_idx, thread_idx, kNumMaxScaleoutRanks > 1);
     EP_PROFILE_STAMP(ctx.local_base, DispatchEntryBarrier);
 
@@ -291,7 +291,9 @@ adaptive_dispatch_impl(
 
                 // Wait for rank and expert count: `num_scaleup_ranks` rank slots (writer = position `i`), then the
                 // `num_experts` expert slots (writer = the rank index owning expert `i - num_scaleup_ranks`)
+                // A writer that times out gets a fault mark and counts as zero tokens; marked writers are not waited for
                 const auto start_clock = clock64();
+                bool writer_faulted = false;
                 for (int i = thread_idx; i < num_scaleup_ranks + num_experts; i += kNumNotifyThreads) {
                     const bool is_rank_slot = i < num_scaleup_ranks;
                     const int expert_slot = i - num_scaleup_ranks;
@@ -303,7 +305,9 @@ adaptive_dispatch_impl(
                         continue;
                     }
                     const auto slot_ptr = workspace_layout.get_scaleup_count_ptr<false>(i, num_scaleup_ranks);
-                    comm::timeout_while<kNumTimeoutCycles>([=](bool is_last_check) {
+                    const auto mask_ptr = workspace_layout.get_peer_mask_ptr(topology::scaleup_peer<kNumMaxScaleupRanks>(
+                        topo, is_rank_slot ? i : position_of(expert_slot / num_experts_per_rank)));
+                    comm::timeout_while<kNumTimeoutCycles>([=, &writer_faulted](bool is_last_check) {
                         // NOTES: the global memory type has 64 bits
                         const auto count = static_cast<int>(ptx::ld_volatile<int64_t>(slot_ptr));
                         const auto decoded = math::encode_decode_positive(count);
@@ -317,11 +321,26 @@ adaptive_dispatch_impl(
                             printf("NIXL EP adaptive notify (direct) timeout, rank: %d, slot: %d, wait %s: %d, count: %d\n",
                                    rank_idx, i, i < num_scaleup_ranks ? "position" : "rank",
                                    i < num_scaleup_ranks ? i : (i - num_scaleup_ranks) / num_experts_per_rank, decoded);
+                            *mask_ptr = 1;
+                        }
+                        if (is_last_check or (peer_faulted and *mask_ptr != 0)) {
+                            *smem_dst = 0;
+                            writer_faulted = true;
+                            return true;
                         }
                         return false;
                     }, start_clock);
                 }
-                ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                // Also drop the counts that marked writers delivered before their fault
+                if (ptx::named_barrier_or<kNumNotifyThreads>(kNotifyBarrierIndex, writer_faulted)) {
+                    for (int i = thread_idx; i < num_scaleup_ranks + num_experts; i += kNumNotifyThreads) {
+                        int& count = i < num_scaleup_ranks ? rank_count[i] : expert_count[i - num_scaleup_ranks];
+                        const int position = i < num_scaleup_ranks ? i : position_of((i - num_scaleup_ranks) / num_experts_per_rank);
+                        if (count != 0 and *workspace_layout.get_peer_mask_ptr(topology::scaleup_peer<kNumMaxScaleupRanks>(topo, position)) != 0)
+                            count = 0;
+                    }
+                    ptx::named_barrier<kNumNotifyThreads>(kNotifyBarrierIndex);
+                }
 
                 // Reduce expert count and add stats
                 for (int i = thread_idx; i < num_experts_per_rank; i += kNumNotifyThreads) {
@@ -886,9 +905,25 @@ adaptive_dispatch_impl(
 
     // Scale-up barrier to ensure data arrival
     // As scale-out tokens have already been consumed by forwarders, no need to do scale-out barrier again
-    comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag1, kNumMaxScaleupRanks, true, true, false>(
+    const bool scaleup_faulted = comm::gpu_barrier_rt<kNumThreads, kNumTimeoutCycles, comm::kHybridDispatchTag1, kNumMaxScaleupRanks, true, true, false>(
         ctx, workspace_layout, topo, sm_idx, thread_idx, /* do not scale-out */ false);
     EP_PROFILE_STAMP(ctx.local_base, DispatchFinalBarrier);
+
+    // A writer marked after its counts arrived may have left tokens unwritten: give each of its tokens a source in its
+    // range and our first local expert only (whose expanded rows fit them all), so the epilogue and combine stay in bounds
+    if (is_direct and scaleup_faulted) {
+        const auto rank_count = math::advance_ptr<int>(smem, 0);
+        for (int i = 0; i < num_scaleup_ranks; ++ i) {
+            if (rank_count[i] == 0 or *workspace_layout.get_peer_mask_ptr(topology::scaleup_peer<kNumMaxScaleupRanks>(topo, i)) == 0)
+                continue;
+            for (int j = thread_idx; j < rank_count[i]; j += kNumThreads) {
+                const auto token_buffer = scaleup_buffer.get_rank_buffer(i).get_token_buffer(j);
+                for (int k = 0; k < kNumTopk; ++ k)
+                    token_buffer.get_topk_idx_ptr()[k] = k == 0 ? rank_idx * num_experts_per_rank : -1;
+                *token_buffer.get_src_token_global_idx_ptr() = (rank_idx - scaleup_rank_idx + i) * num_max_tokens_per_rank + j;
+            }
+        }
+    }
 
     // Trigger the copy epilogue kernel
     cudaTriggerProgrammaticLaunchCompletion();

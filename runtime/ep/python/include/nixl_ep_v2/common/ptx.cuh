@@ -162,6 +162,19 @@ __forceinline__ __device__ void named_barrier(int idx) {
     asm volatile("bar.sync %0, %1;" ::"r"(idx), "r"(kNumThreads));
 }
 
+// `named_barrier` that also returns whether `pred` holds on any of the threads
+template <int kNumThreads>
+__forceinline__ __device__ bool named_barrier_or(int idx, bool pred) {
+    uint32_t ret;
+    asm volatile("{\n\t"
+                 ".reg .pred p, q;\n\t"
+                 "setp.ne.u32 p, %1, 0;\n\t"
+                 "bar.red.or.pred q, %2, %3, p;\n\t"
+                 "selp.u32 %0, 1, 0, q;\n\t"
+                 "}" : "=r"(ret) : "r"(static_cast<uint32_t>(pred)), "r"(idx), "r"(kNumThreads));
+    return ret != 0;
+}
+
 /// LD/ST instructions
 __forceinline__ __device__ int4 ldg_with_gez_pred(const int4* ptr, int value, TMACacheHint cache_hint = TMACacheHint::kEvictFirst) {
     int4 ret = make_int4(0, 0, 0, 0);
