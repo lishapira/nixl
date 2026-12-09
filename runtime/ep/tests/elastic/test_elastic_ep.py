@@ -21,6 +21,7 @@ import json
 import os
 import random
 import tempfile
+import threading
 import time
 from datetime import timedelta
 from itertools import count
@@ -1312,6 +1313,8 @@ def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
     """
     buffer, me = case.buffer, case.buffer.world_rank
     topk_idx, topk_weights = case.routing(phase_idx, me, phase)
+    mask = torch.zeros(case.max_so * case.max_su, dtype=torch.int, device="cuda")
+    zeros = {}
 
     def dispatch(do_expand=False):
         recv_x, _, _, handle, _ = buffer.dispatch(
@@ -1325,7 +1328,9 @@ def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
 
     def combine(recv_x, handle):
         rows = (recv_x[0] if isinstance(recv_x, tuple) else recv_x).shape[0]
-        buffer.combine(x=torch.zeros(rows, case.hidden, dtype=torch.bfloat16, device="cuda"), handle=handle)
+        if rows not in zeros:
+            zeros[rows] = torch.zeros(rows, case.hidden, dtype=torch.bfloat16, device="cuda")
+        buffer.combine(x=zeros[rows], handle=handle)
 
     def exit_victim(delay=1.0):
         store.set(f"phase/{phase_idx}/complete/{me}", json.dumps(record))
@@ -1336,14 +1341,18 @@ def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
         store.wait([f"phase/{phase_idx}/exit/{victim}"], timeout)
 
     if step == "stream":
-        start = time.monotonic()
-        combine(*dispatch())
-        torch.cuda.synchronize()
-        pair_secs = time.monotonic() - start
-        for i in range(1, 16):
-            combine(*dispatch(do_expand=i % 2 == 1))
         if me == victim:
-            exit_victim(random.Random(f"{phase_idx}/{victim}").uniform(0, 15 * pair_secs))
+            store.set(f"phase/{phase_idx}/complete/{me}", json.dumps(record))
+            threading.Timer(random.Random(f"{phase_idx}/{victim}").uniform(0.2, 1), os._exit, (0,)).start()
+        for i in range(2000):
+            combine(*dispatch(do_expand=i % 2 == 1))
+            if me == victim or i % 4 != 3:
+                continue
+            buffer.query_mask_buffer(mask)
+            if mask.any():
+                break
+        if me == victim:
+            time.sleep(60)
     else:
         if me == victim and step == "before":
             exit_victim()
@@ -1358,7 +1367,6 @@ def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
         if me == victim:
             exit_victim()
 
-    mask = torch.zeros(case.max_so * case.max_su, dtype=torch.int, device="cuda")
     buffer.query_mask_buffer(mask)
     marked = mask.nonzero().flatten().tolist()
     assert marked == [victim], f"Rank {me} marked {marked} after rank {victim} exited ({step})"
