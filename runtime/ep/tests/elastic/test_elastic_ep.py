@@ -19,6 +19,7 @@ teardown APIs. See `--help` for options.
 import argparse
 import json
 import os
+import random
 import tempfile
 import time
 from datetime import timedelta
@@ -1300,43 +1301,62 @@ def phase_barrier(store, phase_idx, ranks, world_rank, timeout):
     return barrier
 
 
-FAULT_STEPS = ("before", "dispatch", "combine")
+FAULT_STEPS = ("before", "dispatch", "combine", "stream")
 
 
 def run_fault(case, phase_idx, phase, victim, step, store, timeout, record):
     """
-    One dispatch/combine pair in which `victim` exits: before the pair, or once its dispatch or combine waits at the
-    entry barrier, the survivors launching that kernel after the exit. Survivors must mark only the victim, then recover.
+    Dispatch/combine pairs in which `victim` exits: before a pair, once its dispatch or combine waits at the entry
+    barrier (the survivors launch that kernel after the exit), or at a seeded random time while all ranks run pairs
+    back to back (`stream`, compact and expanded layouts in turn). Survivors must mark only the victim, then recover.
     """
     buffer, me = case.buffer, case.buffer.world_rank
+    topk_idx, topk_weights = case.routing(phase_idx, me, phase)
 
-    def exit_victim():
+    def dispatch(do_expand=False):
+        recv_x, _, _, handle, _ = buffer.dispatch(
+            x=case.payload(case.payload_indices(me)),
+            topk_idx=topk_idx,
+            topk_weights=topk_weights,
+            do_expand=do_expand,
+            **case.dispatch_kwargs(do_cpu_sync=me != victim and step != "stream"),
+        )
+        return recv_x, handle
+
+    def combine(recv_x, handle):
+        rows = (recv_x[0] if isinstance(recv_x, tuple) else recv_x).shape[0]
+        buffer.combine(x=torch.zeros(rows, case.hidden, dtype=torch.bfloat16, device="cuda"), handle=handle)
+
+    def exit_victim(delay=1.0):
         store.set(f"phase/{phase_idx}/complete/{me}", json.dumps(record))
-        time.sleep(1)  # A launched kernel reaches its entry barrier and waits for the survivors
+        time.sleep(delay)  # Launched kernels run, or wait for the survivors at an entry barrier
         os._exit(0)
 
     def await_victim_exit():
         store.wait([f"phase/{phase_idx}/exit/{victim}"], timeout)
 
-    if me == victim and step == "before":
-        exit_victim()
-    if me != victim and step in ("before", "dispatch"):
-        await_victim_exit()
-    topk_idx, topk_weights = case.routing(phase_idx, me, phase)
-    _, _, _, handle, _ = buffer.dispatch(
-        x=case.payload(case.payload_indices(me)),
-        topk_idx=topk_idx,
-        topk_weights=topk_weights,
-        **case.dispatch_kwargs(do_cpu_sync=me != victim),
-    )
-    if me == victim and step == "dispatch":
-        exit_victim()
-    if me != victim and step == "combine":
-        await_victim_exit()
-    rows = handle.recv_src_metadata.shape[0]
-    buffer.combine(x=torch.zeros(rows, case.hidden, dtype=torch.bfloat16, device="cuda"), handle=handle)
-    if me == victim:
-        exit_victim()
+    if step == "stream":
+        start = time.monotonic()
+        combine(*dispatch())
+        torch.cuda.synchronize()
+        pair_secs = time.monotonic() - start
+        for i in range(1, 16):
+            combine(*dispatch(do_expand=i % 2 == 1))
+        if me == victim:
+            exit_victim(random.Random(f"{phase_idx}/{victim}").uniform(0, 15 * pair_secs))
+    else:
+        if me == victim and step == "before":
+            exit_victim()
+        if me != victim and step in ("before", "dispatch"):
+            await_victim_exit()
+        recv_x, handle = dispatch()
+        if me == victim and step == "dispatch":
+            exit_victim()
+        if me != victim and step == "combine":
+            await_victim_exit()
+        combine(recv_x, handle)
+        if me == victim:
+            exit_victim()
 
     mask = torch.zeros(case.max_so * case.max_su, dtype=torch.int, device="cuda")
     buffer.query_mask_buffer(mask)
@@ -1581,7 +1601,7 @@ def make_parser() -> argparse.ArgumentParser:
         "--fault",
         default="",
         help="testing only: JSON list of [phase, world rank, step]; after the phase's checks the rank exits at step "
-        f"{'/'.join(FAULT_STEPS)} of one more pair, and the next phase lists the survivors (one NVLink domain)",
+        f"{'/'.join(FAULT_STEPS)} of extra dispatch/combine pairs, and the next phase lists the survivors (one NVLink domain)",
     )
     parser.add_argument(
         "--max-scaleup-ranks",
