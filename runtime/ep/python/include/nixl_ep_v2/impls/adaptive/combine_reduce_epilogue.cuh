@@ -71,9 +71,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     const auto comm_buffer = is_direct ? scaleup_buffer : layout::BufferLayout<false>(
         comm_token_layout, num_tokens_in_layout, num_max_tokens_per_rank, scaleup_buffer.get_buffer_end_ptr());
     // Unequal domains: an orphan reads a domain without its position from the proxy's relay rows (over NVLink)
-    const auto relay_rows = layout::BufferLayout<false>(comm_token_layout, kNumRelaySlots, num_max_tokens_per_rank, relay_buffer);
-    const auto relay_transport = nixl::NIXLTransport(kNumRelaySlots > 0 and topo.relay_orphan_domains != 0 ?
-        nixl::load_context(topo.transport) : nixl::NIXLDeviceContext{}, 0);
+    const bool reads_relay_rows = kNumRelaySlots > 0 and not is_direct and topo.relay_orphan_domains != 0;
 
     // Store buffers
     const auto output_token_layout = layout::TokenLayout(kNumHiddenBytes, 0, 0, false);
@@ -163,7 +161,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
         using combine_vec_t = int4;
         constexpr int kHiddenVec = kHidden * sizeof(nv_bfloat16) / sizeof(combine_vec_t);
         constexpr int kUnrollFactor = get_max_unroll_factor<kHiddenVec, 4>();
-        const auto reduce_with = [&]<int kNumTokensInLayout>() {
+        const auto reduce_with = [&]<int kNumTokensInLayout, bool kReadsRelayRows = false>() {
             int topk_slot_idx[kNumTokensInLayout];
             compute_topk_slots(
                 topk_slot_idx, reduce_valid_mask,
@@ -174,11 +172,16 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout>(
                 lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
                 /* Get source base */ [=](int slot_idx) {
-                    if (kNumRelaySlots > 0 and not is_direct and slot_idx >= 0 and ((topo.relay_orphan_domains >> slot_idx) & 1u)) {
-                        const int route = topo.relay->orphan_routes[slot_idx][token_idx % num_channels];
-                        return static_cast<combine_vec_t*>(relay_transport.get_p2p_ptr(
-                            relay_rows.get_rank_buffer(route & 31).get_token_buffer(token_idx).get_base_ptr(),
-                            topology::scaleup_peer<kNumMaxScaleupRanks>(topo, route >> 5)));
+                    // Loaded here: values loaded before the token loop would stay live in the plain reduction too
+                    if constexpr (kReadsRelayRows) {
+                        const auto relay_topo = topology::load(topology_ptr);
+                        if (slot_idx >= 0 and ((relay_topo.relay_orphan_domains >> slot_idx) & 1u)) {
+                            const int route = relay_topo.relay->orphan_routes[slot_idx][token_idx % num_channels];
+                            const auto relay_rows = layout::BufferLayout<false>(comm_token_layout, kNumRelaySlots, num_max_tokens_per_rank, relay_buffer);
+                            return static_cast<combine_vec_t*>(nixl::NIXLTransport(nixl::load_context(relay_topo.transport), 0).get_p2p_ptr(
+                                relay_rows.get_rank_buffer(route & 31).get_token_buffer(token_idx).get_base_ptr(),
+                                topology::scaleup_peer<kNumMaxScaleupRanks>(relay_topo, route >> 5)));
+                        }
                     }
                     return static_cast<combine_vec_t*>(
                         comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
@@ -193,7 +196,10 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                     nullptr : static_cast<combine_vec_t*>(bias_1_buffer.get_token_buffer(token_idx).get_base_ptr())
             );
         };
-        switch (num_tokens_in_layout) {
+        // Only orphans test each row for a relay: the test slows the reduction (direct mode most)
+        if (reads_relay_rows)
+            reduce_with.template operator()<kNumTopk, true>();
+        else switch (num_tokens_in_layout) {
             case 1: reduce_with.template operator()<1>(); break;
             case 2: reduce_with.template operator()<2>(); break;
             case 4: reduce_with.template operator()<(kNumTopk >= 4 ? 4 : kNumTopk)>(); break;
