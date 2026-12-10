@@ -78,6 +78,7 @@ def make_buffer(
         debug_emulated_nvlink_domain=(
             world_rank // max_su if args.emulate_nvlink_domains else None
         ),
+        num_relay_slots=args.num_relay_slots,
     )
     assert buffer.deterministic
     buffer.deterministic = False
@@ -595,7 +596,13 @@ def check_dispatch(
         handle.num_recv_tokens_device.item() == num_recv
     ), f"[{tag}] receive count mismatch"
     _, su_extent = case.extent(phase)
-    source_positions = (exp_gidx // case.num_max_tokens_per_rank) % su_extent
+    source_ranks = exp_gidx // case.num_max_tokens_per_rank
+    source_positions = source_ranks % su_extent
+    # A relayed token arrives in its host's region (the proxy's position), not its source's
+    domain = rank_coordinates(case.buffer)[0]
+    for a, i, d, p, _ in case.buffer._relay_routes:
+        if d == domain:
+            source_positions[source_ranks == a * su_extent + i] = p
     prefix = exp_gidx.new_zeros(case.max_su + 1)
     prefix[:su_extent] = torch.bincount(source_positions, minlength=su_extent).cumsum(0)
     prefix[-1] = num_recv
@@ -1423,6 +1430,12 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
         help="physical slots in the declared maximum world",
     )
     parser.add_argument("--allow-multiple-reduction", type=int, default=1)
+    parser.add_argument(
+        "--num-relay-slots",
+        type=int,
+        default=0,
+        help="relayed streams per rank, so that plans may activate domains of unequal sizes",
+    )
     parser.add_argument("--prefer-overlap-with-compute", type=int, default=0)
     parser.add_argument(
         "--hot-rank-fraction",
