@@ -817,7 +817,7 @@ adaptive_dispatch_impl(
         scaleout_recv_buffer = scaleout_recv_buffer.get_channel_buffer(channel_idx, num_max_tokens_per_channel);
         scaleup_buffer = scaleup_buffer.get_rank_buffer(scaleup_rank_idx);
 
-        // Shape of `token_metadata_at_forward`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, kNumForwardMetadataDims]`
+        // Shape of `token_metadata_at_forward`: `[num_channels, num_source_lanes * num_max_tokens_per_channel + 1, kNumForwardMetadataDims]`
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
         const int num_tokens_in_linked_list = num_max_tokens_per_channel * num_source_lanes + 1;
         token_metadata_at_forward += channel_idx * (num_tokens_in_linked_list * kNumForwardMetadataDims);

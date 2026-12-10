@@ -324,7 +324,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             __syncwarp();
         };
 
-        // Shape of `channel_linked_list`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, num_scaleup_ranks]`
+        // Shape of `channel_linked_list`: `[num_channels, num_source_lanes * num_max_tokens_per_channel + 1, num_scaleup_ranks]`
         // Iterate until all scale-up peers finish
         int dst_scaleup_rank_idx = channel_idx;
         int stored_ll_idx[kNumScaleupRanksPerLane] = {}, stored_token_idx[kNumScaleupRanksPerLane] = {};
@@ -508,7 +508,7 @@ adaptive_combine_impl(nv_bfloat16* x,
         // Shift into the right buffer
         scaleout_send_buffer = scaleout_send_buffer.get_channel_buffer(channel_idx, num_source_lanes * num_max_tokens_per_channel);
 
-        // Shape of `token_metadata_at_forward`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, kNumForwardMetadataDims]`
+        // Shape of `token_metadata_at_forward`: `[num_channels, num_source_lanes * num_max_tokens_per_channel + 1, kNumForwardMetadataDims]`
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
         token_metadata_at_forward += channel_idx * (num_tokens_in_linked_list * kNumForwardMetadataDims);
         const auto incremental_combine_domains = static_cast<uint32_t>(__ldg(token_metadata_at_forward +

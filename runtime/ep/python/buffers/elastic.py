@@ -264,7 +264,8 @@ class ElasticBuffer:
         num_launch_sms: the fixed main dispatch/combine block count, selected at construction.
         runtime: the C++ runtime.
 
-    Elasticity: active ranks must form a supported product of discovered NVLink domains and internal positions. `connect_ranks` prepares peers, `set_active_ranks` activates membership, and
+    Elasticity: active ranks must form a supported product of discovered NVLink domains and internal positions, or with `num_relay_slots`
+    domains of unequal sizes. `connect_ranks` prepares peers, `set_active_ranks` activates membership, and
     `disconnect_ranks` excludes and retires departing peers. The kernels read the topology descriptor (`EPTopology`).
     Only active ranks launch dispatch/combine. Construction initializes this rank alone.
     A single active rank can run dispatch/combine before connecting peers, including warm-up and graph capture.
@@ -638,7 +639,8 @@ class ElasticBuffer:
         Exclude departing peers and retire their connections outside capture, after draining the old world and a host rendezvous.
         Every retained group member must retire each departing rank; departing ranks must retire all their peers.
         Complete retirement across the group before the next connection round.
-        An active caller's remaining ranks must form a product of domains and positions; the mode follows that world.
+        An active caller's remaining ranks must form a product of domains and positions (or, with `num_relay_slots`, unequal
+        domains); the mode follows that world.
         An inactive caller only retires connections, preserving its membership descriptor. An empty list does nothing.
         A live rank sitting a world out is only excluded with `set_active_ranks`.
         """
@@ -701,7 +703,8 @@ class ElasticBuffer:
             self._relay_routes = routes
 
     def set_active_ranks(self, active_ranks: Sequence[int]) -> None:
-        """Validate and activate connected ranks forming a product of domains and positions; the mode follows the new world.
+        """Validate and activate connected ranks forming a product of domains and positions (or, with `num_relay_slots`, unequal
+        domains that pairwise share a position); the mode follows the new world.
 
         Call after draining the old world and completing a host rendezvous.
         """
