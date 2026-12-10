@@ -666,7 +666,7 @@ adaptive_dispatch_impl(
             lane_peer = topology::scaleup_peer<kNumMaxScaleupRanks>(topo, route >> 5);
             lane_ready_atomic_buff = ready_atomic_buff + channel_idx * topology::kNumMaxScaleoutRanksCap + num_scaleout_ranks + (route & 31);
             lane_staging_ptr = transport.get_p2p_ptr(relay_staging.get_rank_buffer(route & 31)
-                .get_channel_buffer(channel_idx, num_max_tokens_per_channel).get_base_ptr(), lane_peer);
+                .get_channel_buffer(channel_idx, num_max_tokens_per_channel).base, lane_peer);
         }
         const auto update_scaleout_tail = [&](bool finish_flag = false) {
             if (topo.is_scaleout_active(lane_idx) and
