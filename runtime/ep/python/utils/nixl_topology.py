@@ -3,7 +3,7 @@
 
 """Internal rank mapping, membership masks and communication mode selection."""
 
-from typing import Mapping, Sequence, Tuple
+from typing import Dict, List, Mapping, Sequence, Tuple
 
 from .nixl_fabric import group_fabric_records
 
@@ -40,6 +40,74 @@ def masks_of(
             "Active ranks must form a product of discovered NVLink domains and internal positions"
         )
     return sum(1 << d for d in domains), sum(1 << p for p in positions)
+
+
+def domain_masks_of(
+    active_ranks: Sequence[int], rank_mapping: Mapping[int, int], max_positions: int
+) -> Tuple[int, int, Dict[int, int]]:
+    """Like `masks_of` for any shape: the domain mask, the union of the position masks, and each domain's own."""
+    active = list(active_ranks)
+    if not active or any(
+        type(rank) is not int or rank not in rank_mapping for rank in active
+    ):
+        raise ValueError(
+            "Active ranks must be nonempty integers; connect the requested ranks before activation"
+        )
+    masks = {}
+    for rank in active:
+        domain, position = divmod(rank_mapping[rank], max_positions)
+        masks[domain] = masks.get(domain, 0) | 1 << position
+    union = 0
+    for mask in masks.values():
+        union |= mask
+    return sum(1 << d for d in masks), union, masks
+
+
+def relay_routes(
+    position_masks: Mapping[int, int], num_relay_slots: int
+) -> List[Tuple[int, int, int, int, int]]:
+    """Relay routes `(domain a, position i, domain d, proxy position p, slot v)` of unequal domains.
+
+    (a, i) is an orphan toward d when d lacks position i: it relays through the proxy (a, p) and the host (d, p),
+    on slot v, free at both. Every rank computes all routes from the same input, so all ranks agree. Orphans with the
+    fewest shared positions go first; each takes the p with the fewest streams at both ends, then the lowest p.
+    """
+
+    def bits(mask):
+        return [k for k in range(mask.bit_length()) if mask >> k & 1]
+
+    orphans = []
+    for a in sorted(position_masks):
+        for d in sorted(position_masks):
+            shared = position_masks[a] & position_masks[d]
+            if a != d and not shared:
+                raise ValueError(
+                    f"NVLink domains {a} and {d} share no active position, so no rail joins them"
+                )
+            if a != d:
+                orphans += [
+                    (len(bits(shared)), a, i, d)
+                    for i in bits(position_masks[a] & ~position_masks[d])
+                ]
+    used, routes = {}, []
+    for _, a, i, d in sorted(orphans):
+        best = None
+        for p in bits(position_masks[a] & position_masks[d]):
+            ends = used.get((a, p), set()) | used.get((d, p), set())
+            free = [v for v in range(num_relay_slots) if v not in ends]
+            load = len(used.get((a, p), ())) + len(used.get((d, p), ()))
+            if free and (best is None or load < best[0]):
+                best = (load, p, free[0])
+        if best is None:
+            raise ValueError(
+                f"Rank (domain {a}, position {i}) has no free relay slot toward domain {d}; "
+                "raise `num_relay_slots` or activate more shared positions"
+            )
+        _, p, v = best
+        used.setdefault((a, p), set()).add(v)
+        used.setdefault((d, p), set()).add(v)
+        routes.append((a, i, d, p, v))
+    return routes
 
 
 def build_rank_mapping(records, snapshots, max_domains, max_positions):

@@ -34,7 +34,7 @@ barrier_impl(const topology::EPTopology* topology_ptr) {
         const auto start_clock = clock64();
         for (int i = thread_idx; i < topo.num_scaleout_ranks * ctx.num_channels; i += kNumThreads) {
             const int domain = i / ctx.num_channels;
-            if (not topo.is_scaleout_active(domain) or domain == topo.scaleout_rank_idx)
+            if (not topo.is_rail_active(domain) or domain == topo.scaleout_rank_idx)
                 continue;
             const auto channel_transport = nixl::NIXLTransport(ctx, i % ctx.num_channels);
             comm::red_add_rel_and_wait<kNumTimeoutCycles>(
@@ -45,6 +45,10 @@ barrier_impl(const topology::EPTopology* topology_ptr) {
     __syncthreads();
 
     // Incoming arrivals certify the peers' drains; await our own arrival completions before returning too.
+    // Unequal domains: a scale-up leg first, so that ranks no rail reaches (an orphan) are waited for too
+    if (topo.relay != nullptr and topo.num_active_scaleup_ranks() > 1)
+        comm::peer_barrier_leg_rt<kNumThreads, kNumTimeoutCycles, comm::kKernelBarrierTag, kNumMaxScaleupRanks, true>(
+            transport, workspace_layout, topo, comm::Leg::kScaleup, thread_idx);
     if (topo.num_active_scaleout_ranks() > 1)
         comm::peer_barrier_leg_rt<kNumThreads, kNumTimeoutCycles, comm::kKernelBarrierTag, kNumMaxScaleupRanks, true>(
             transport, workspace_layout, topo, comm::Leg::kScaleout, thread_idx);

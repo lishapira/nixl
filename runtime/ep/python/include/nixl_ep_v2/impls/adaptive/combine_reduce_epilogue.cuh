@@ -23,12 +23,13 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kHidden,
           int kNumExpertsPerRank, int kNumTopk,
           int64_t kNumTimeoutCycles,
+          int kNumRelaySlots,
           int kNumThreads = kNumWarps * 32,
           int kNumHiddenBytes = kHidden * sizeof(nv_bfloat16)>
 __global__ void __launch_bounds__(kNumThreads, 1)
 combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              topk_idx_t* combined_topk_idx,
-                             void* buffer,
+                             void* buffer, void* relay_buffer,
                              void* bias_0, void* bias_1,
                              const int num_combined_tokens,
                              const topology::EPTopology* topology_ptr,
@@ -64,11 +65,15 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     extern __shared__ __align__(ptx::kNumTMAAlignBytes) int8_t smem[];
     const auto comm_token_layout = layout::TokenLayout(kNumHiddenBytes, 0, 0, false);
     const auto scaleup_buffer = layout::BufferLayout<false>(
-        comm_token_layout, num_tokens_in_scaleup_layout, num_scaleout_ranks * num_max_tokens_per_rank, buffer);
+        comm_token_layout, num_tokens_in_scaleup_layout, (num_scaleout_ranks + (kNumRelaySlots > 0 ? topo.num_relay_lanes : 0)) * num_max_tokens_per_rank, buffer);
     // Direct: the rows are the scale-up buffer the combine kernel wrote (its layout, its row stride); hybrid: the
     // scale-out receive rows after it, one `num_max_tokens_per_rank` row per reduce rank
     const auto comm_buffer = is_direct ? scaleup_buffer : layout::BufferLayout<false>(
         comm_token_layout, num_tokens_in_layout, num_max_tokens_per_rank, scaleup_buffer.get_buffer_end_ptr());
+    // Unequal domains: an orphan reads a domain without its position from the proxy's relay rows (over NVLink)
+    const auto relay_rows = layout::BufferLayout<false>(comm_token_layout, kNumRelaySlots, num_max_tokens_per_rank, relay_buffer);
+    const auto relay_transport = nixl::NIXLTransport(kNumRelaySlots > 0 and topo.relay_orphan_domains != 0 ?
+        nixl::load_context(topo.transport) : nixl::NIXLDeviceContext{}, 0);
 
     // Store buffers
     const auto output_token_layout = layout::TokenLayout(kNumHiddenBytes, 0, 0, false);
@@ -103,7 +108,8 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             const int owner_slot = topology::rank_slot(topo, owner);
             const int owner_domain = owner_slot / kNumMaxScaleupRanks, owner_position = owner_slot % kNumMaxScaleupRanks;
             // A selection of a masked rank's expert was dropped at dispatch: no row to reduce, weight zero
-            if (owner >= 0 and (owner_slot < 0 or not topo.is_active(owner_domain, owner_position)))
+            if (owner >= 0 and (owner_slot < 0 or not topo.is_scaleout_active(owner_domain) or
+                                not topology::is_domain_position_active<kNumMaxScaleupRanks>(topo, owner_domain, owner_position)))
                 owner = -1;
             stored_dst_rank_idx = owner >= 0 ? (is_direct ? owner_position : owner_domain) : -1;
         }
@@ -168,6 +174,12 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
             combine_reduce<kHiddenVec, kUnrollFactor, kNumTokensInLayout>(
                 lane_idx, topk_slot_idx, static_cast<combine_vec_t*>(tma_buffer.get_base_ptr()),
                 /* Get source base */ [=](int slot_idx) {
+                    if (kNumRelaySlots > 0 and not is_direct and slot_idx >= 0 and ((topo.relay_orphan_domains >> slot_idx) & 1u)) {
+                        const int route = topo.relay->orphan_routes[slot_idx][token_idx % num_channels];
+                        return static_cast<combine_vec_t*>(relay_transport.get_p2p_ptr(
+                            relay_rows.get_rank_buffer(route & 31).get_token_buffer(token_idx).get_base_ptr(),
+                            topology::scaleup_peer<kNumMaxScaleupRanks>(topo, route >> 5)));
+                    }
                     return static_cast<combine_vec_t*>(
                         comm_buffer.get_rank_buffer(slot_idx).get_token_buffer(token_idx).get_base_ptr());
                 },

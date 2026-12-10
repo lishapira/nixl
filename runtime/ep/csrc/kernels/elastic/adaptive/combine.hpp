@@ -26,6 +26,7 @@ public:
         int hidden;
         int num_topk;
         int64_t num_timeout_cycles;
+        int num_relay_slots;
 
         // Parameters
         nv_bfloat16* x;
@@ -33,7 +34,7 @@ public:
         int* psum_num_recv_tokens_per_scaleup_rank;
         int* token_metadata_at_forward;
         int* channel_linked_list;
-        void* buffer; void* send_buffer;
+        void* buffer; void* send_buffer; void* relay_buffer;
         const topology::EPTopology* topology;
         int num_reduced_tokens;
         int num_combined_tokens;
@@ -49,7 +50,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_combine_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d>);
 }
 )",
                            args.use_expanded_layout ? "true" : "false", args.allow_multiple_reduction ? "true" : "false",
@@ -60,7 +61,8 @@ static void __instantiate_kernel() {
                            args.hidden,
                            args.num_topk,
                            args.num_timeout_cycles,
-                           args.launch_args.num_threads / 32);
+                           args.launch_args.num_threads / 32,
+                           args.num_relay_slots);
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -70,7 +72,7 @@ static void __instantiate_kernel() {
                                                  args.psum_num_recv_tokens_per_scaleup_rank,
                                                  args.token_metadata_at_forward,
                                                  args.channel_linked_list,
-                                                 args.buffer, args.send_buffer,
+                                                 args.buffer, args.send_buffer, args.relay_buffer,
                                                  args.topology,
                                                  args.num_reduced_tokens,
                                                  args.num_combined_tokens,
@@ -83,12 +85,13 @@ static void launch_combine(void* x,
                            int* psum_num_recv_tokens_per_scaleup_rank,
                            int* token_metadata_at_forward,
                            int* channel_linked_list,
-                           void* buffer, void* send_buffer,
+                           void* buffer, void* send_buffer, void* relay_buffer,
                            const topology::EPTopology* topology,
                            int num_reduced_tokens, int num_combined_tokens, int num_max_tokens_per_rank,
                            int hidden,
                            int num_topk,
                            int64_t num_timeout_cycles,
+                           int num_relay_slots,
                            bool direct_only, int num_max_scaleup_ranks,
                            int num_launch_sms,
                            int num_channels_per_sm,
@@ -115,12 +118,13 @@ static void launch_combine(void* x,
         .hidden = hidden,
         .num_topk = num_topk,
         .num_timeout_cycles = num_timeout_cycles,
+        .num_relay_slots = num_relay_slots,
         .x = static_cast<nv_bfloat16*>(x),
         .src_metadata = src_metadata,
         .psum_num_recv_tokens_per_scaleup_rank = psum_num_recv_tokens_per_scaleup_rank,
         .token_metadata_at_forward = token_metadata_at_forward,
         .channel_linked_list = channel_linked_list,
-        .buffer = buffer, .send_buffer = send_buffer,
+        .buffer = buffer, .send_buffer = send_buffer, .relay_buffer = relay_buffer,
         .topology = topology,
         .num_reduced_tokens = num_reduced_tokens,
         .num_combined_tokens = num_combined_tokens,
@@ -143,11 +147,12 @@ public:
         int hidden;
         int num_experts_per_rank, num_topk;
         int64_t num_timeout_cycles;
+        int num_relay_slots;
 
         // Parameters
         nv_bfloat16* combined_x;
         topk_idx_t* combined_topk_idx;
-        void* buffer;
+        void* buffer; void* relay_buffer;
         void* bias_0;
         void* bias_1;
         int num_combined_tokens;
@@ -164,7 +169,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&combine_reduce_epilogue_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&combine_reduce_epilogue_impl<%s, %s, %s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
 }
 )",                        args.use_expanded_layout ? "true" : "false", args.allow_multiple_reduction ? "true" : "false",
                            args.direct_only ? "true" : "false",
@@ -174,14 +179,14 @@ static void __instantiate_kernel() {
                            args.num_max_scaleup_ranks,
                            args.hidden,
                            args.num_experts_per_rank, args.num_topk,
-                           args.num_timeout_cycles);
+                           args.num_timeout_cycles, args.num_relay_slots);
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
         EP_CUDA_UNIFIED_CHECK(jit::launch_kernel(kernel, config,
                                                  args.combined_x,
                                                  args.combined_topk_idx,
-                                                 args.buffer,
+                                                 args.buffer, args.relay_buffer,
                                                  args.bias_0, args.bias_1,
                                                  args.num_combined_tokens,
                                                  args.topology,
@@ -195,7 +200,8 @@ static void launch_combine_reduce_epilogue(void* combined_x,
                                            int hidden,
                                            int num_experts_per_rank, int num_topk,
                                            int64_t num_timeout_cycles,
-                                           void* buffer,
+                                           int num_relay_slots,
+                                           void* buffer, void* relay_buffer,
                                            void* bias_0, void* bias_1,
                                            const topology::EPTopology* topology,
                                            int num_sms, int num_launch_sms, int num_smem_bytes,
@@ -219,9 +225,10 @@ static void launch_combine_reduce_epilogue(void* combined_x,
         .hidden = hidden,
         .num_experts_per_rank = num_experts_per_rank, .num_topk = num_topk,
         .num_timeout_cycles = num_timeout_cycles,
+        .num_relay_slots = num_relay_slots,
         .combined_x = static_cast<nv_bfloat16*>(combined_x),
         .combined_topk_idx = combined_topk_idx,
-        .buffer = buffer,
+        .buffer = buffer, .relay_buffer = relay_buffer,
         .bias_0 = bias_0, .bias_1 = bias_1,
         .num_combined_tokens = num_combined_tokens,
         .topology = topology,

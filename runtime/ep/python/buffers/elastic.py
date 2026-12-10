@@ -27,8 +27,10 @@ from ..utils.nixl_topology import (
     _MODE_NAMES,
     _mode_code,
     build_rank_mapping,
+    domain_masks_of,
     masks_of,
     mode_of,
+    relay_routes,
 )
 
 
@@ -299,6 +301,7 @@ class ElasticBuffer:
         explicitly_destroy: bool = False,
         num_launch_sms: int = 24,
         debug_emulated_nvlink_domain: Optional[int] = None,
+        num_relay_slots: int = 0,
     ):
         """
         Initialize this rank's buffer without accessing a Store or waiting for peers.
@@ -334,6 +337,8 @@ class ElasticBuffer:
             debug_emulated_nvlink_domain: testing only: put this rank in this emulated NVLink domain
                 (`[0, max_num_scaleout_ranks)`) instead of discovering the physical topology, so peers
                 in other domains use RDMA. Every peer must emulate.
+            num_relay_slots: relayed streams per rank (0 through 8, at most 32 with `max_num_scaleout_ranks`), so that
+                domains of unequal sizes can be active; 0 (default) requires equal domains. Must match across peers.
         """
         if store is None:
             raise ValueError("ElasticBuffer requires a Store at construction")
@@ -374,6 +379,8 @@ class ElasticBuffer:
         self.prefer_overlap_with_compute = prefer_overlap_with_compute
         self.deterministic = deterministic
         self.store = store
+        self._num_relay_slots = num_relay_slots
+        self._relay_routes: List[Tuple[int, int, int, int, int]] = []
 
         num_bytes = self.get_buffer_size_hint(
             max_num_scaleout_ranks,
@@ -383,6 +390,7 @@ class ElasticBuffer:
             num_topk,
             use_fp8_dispatch,
             allow_multiple_reduction,
+            num_relay_slots,
         )
         self.num_bytes = num_bytes
         self.num_max_tokens_per_rank = num_max_tokens_per_rank
@@ -409,6 +417,7 @@ class ElasticBuffer:
                 if debug_emulated_nvlink_domain is None
                 else debug_emulated_nvlink_domain
             ),
+            num_relay_slots,
         )
         # Complete local initialization before callers use the buffer on another stream.
         torch.cuda.synchronize()
@@ -440,6 +449,7 @@ class ElasticBuffer:
         num_topk: int,
         use_fp8_dispatch: bool = False,
         allow_multiple_reduction: bool = True,
+        num_relay_slots: int = 0,
     ) -> int:
         """
         Query the communication buffer size (excluding workspace) for the declared maximum world, without constructing a buffer.
@@ -452,6 +462,7 @@ class ElasticBuffer:
             num_topk: required integer from 1 through 32; top-k capacity used for buffer sizing.
             use_fp8_dispatch: size dispatch arenas for FP8/NVFP4 inputs; pass the same value to the constructor.
             allow_multiple_reduction: whether to allow multiple reductions in combine.
+            num_relay_slots: relayed streams per rank for unequal domains; pass the same value to the constructor.
 
         Returns:
             size: the communication buffer size in bytes (2 MB-aligned).
@@ -466,6 +477,7 @@ class ElasticBuffer:
             num_topk,
             use_fp8_dispatch,
             allow_multiple_reduction,
+            num_relay_slots,
         )
 
     def read_profile(self) -> Dict[str, torch.Tensor]:
@@ -659,19 +671,34 @@ class ElasticBuffer:
         active_ranks: Optional[Sequence[int]] = None,
         disconnect_ranks: Sequence[int] = (),
     ) -> None:
-        scaleout_mask, scaleup_mask = (
-            self._masks_of(active_ranks)
-            if active_ranks is not None
-            else self._get_topology_masks()
-        )
+        # With relay slots, unequal domains activate with the union as the position mask, plus each domain's own
+        domain_masks, routes = {}, []
+        if active_ranks is not None and self._num_relay_slots > 0:
+            scaleout_mask, scaleup_mask, domain_masks = domain_masks_of(
+                active_ranks, self._prepared_mapping, self.max_num_scaleup_ranks
+            )
+            if any(mask != scaleup_mask for mask in domain_masks.values()):
+                routes = relay_routes(domain_masks, self._num_relay_slots)
+        else:
+            scaleout_mask, scaleup_mask = (
+                self._masks_of(active_ranks)
+                if active_ranks is not None
+                else self._get_topology_masks()
+            )
         # The position mask crosses the extension as 64-bit words (a whole NVL72 domain needs more than 64 bits)
         words = [
             (scaleup_mask >> (64 * i)) & ((1 << 64) - 1)
             for i in range(max(1, (scaleup_mask.bit_length() + 63) // 64))
         ]
+        domain_words = [
+            [(domain_masks.get(d, 0) >> (64 * i)) & ((1 << 64) - 1) for i in range(len(words))]
+            for d in range(max(domain_masks, default=-1) + 1)
+        ] if routes else []
         self.runtime.update_topology_masks(
-            _mode_code(mode_of(scaleout_mask)), scaleout_mask, words, disconnect_ranks
+            _mode_code(mode_of(scaleout_mask)), scaleout_mask, words, disconnect_ranks, domain_words, routes
         )
+        if active_ranks is not None:
+            self._relay_routes = routes
 
     def set_active_ranks(self, active_ranks: Sequence[int]) -> None:
         """Validate and activate connected ranks forming a product of domains and positions; the mode follows the new world.

@@ -25,6 +25,7 @@ template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnl
           int kNumTopk,
           int64_t kNumTimeoutCycles,
           int kNumWarps,
+          int kNumRelaySlots,
           int kNumScaleupRanksPerLane = math::constexpr_ceil_div(kNumMaxScaleupRanks, 32),
           int kNumScaleupUpdateInterval = 3,
           int kNumScaleupWarps = kNumChannelsPerSM,
@@ -37,7 +38,7 @@ adaptive_combine_impl(nv_bfloat16* x,
                       int* psum_num_recv_tokens_per_scaleup_rank,
                       int* token_metadata_at_forward,
                       int* channel_linked_list,
-                      void* buffer, void* send_buffer,
+                      void* buffer, void* send_buffer, void* relay_buffer,
                       const topology::EPTopology* topology_ptr,
                       int num_reduced_tokens,
                       const int num_combined_tokens,
@@ -66,7 +67,9 @@ adaptive_combine_impl(nv_bfloat16* x,
     const int scaleout_rank_idx = topo.scaleout_rank_idx, scaleup_rank_idx = topo.scaleup_rank_idx;
     constexpr int num_channels = kNumChannelsPerSM * kNumLaunchSMs;
     const int num_max_tokens_per_channel = math::ceil_div(num_max_tokens_per_rank, num_channels);
-    const int num_tokens_in_linked_list = num_scaleout_ranks * num_max_tokens_per_channel + 1;
+    // Dispatch's source lanes: one per domain, then (unequal domains) one per relay slot
+    const int num_source_lanes = num_scaleout_ranks + (kNumRelaySlots > 0 ? topo.num_relay_lanes : 0);
+    const int num_tokens_in_linked_list = num_source_lanes * num_max_tokens_per_channel + 1;
 
     // Layout decisions
     const bool use_scaleout_rank_layout = use_rank_layout(kAllowMultipleReduction, num_scaleout_ranks, kNumTopk);
@@ -100,14 +103,16 @@ adaptive_combine_impl(nv_bfloat16* x,
 
     // All the buffer layouts
     auto scaleup_buffer = layout::BufferLayout<false>(
-        token_layout, num_tokens_in_scaleup_layout, num_scaleout_ranks * num_max_tokens_per_rank,
+        token_layout, num_tokens_in_scaleup_layout, num_source_lanes * num_max_tokens_per_rank,
         buffer);
     auto scaleout_recv_buffer = layout::BufferLayout<false>(
         token_layout, num_tokens_in_scaleout_layout, num_max_tokens_per_rank,
         scaleup_buffer.get_buffer_end_ptr());
     auto scaleout_send_buffer = layout::BufferLayout<false>(
-        token_layout, kAllowMultipleReduction ? 1 : kNumTopk, num_channels * (num_scaleout_ranks * num_max_tokens_per_channel),
+        token_layout, kAllowMultipleReduction ? 1 : kNumTopk, num_channels * (num_source_lanes * num_max_tokens_per_channel),
         send_buffer);
+    // Unequal domains: a host returns an orphan's rows into the proxy's relay rows, where the orphan reads them
+    const auto relay_rows = layout::BufferLayout<false>(token_layout, kNumRelaySlots, num_max_tokens_per_rank, relay_buffer);
 
     // Init TMA for scale-up and forward warps
     ptx::arrival_phase phase = 0;
@@ -501,7 +506,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             ptx::warpgroup_reg_alloc<kNumRegistersForForwardWarps>();
 
         // Shift into the right buffer
-        scaleout_send_buffer = scaleout_send_buffer.get_channel_buffer(channel_idx, num_scaleout_ranks * num_max_tokens_per_channel);
+        scaleout_send_buffer = scaleout_send_buffer.get_channel_buffer(channel_idx, num_source_lanes * num_max_tokens_per_channel);
 
         // Shape of `token_metadata_at_forward`: `[num_channels, num_scaleout_ranks * num_max_tokens_per_channel + 1, kNumForwardMetadataDims]`
         constexpr int kNumForwardMetadataDims = 2 + kNumTopk * 2;
@@ -722,7 +727,17 @@ adaptive_combine_impl(nv_bfloat16* x,
                     const int src_topk_idx = ptx::get_master_lane_idx(ptx::gather(stored_src_scaleup_rank_idx >= 0));
                     scaleout_recv_buffer_rank_idx = src_topk_idx;
                 }
-                const auto recv_token_buffer = scaleout_recv_buffer.get_rank_buffer(scaleout_recv_buffer_rank_idx).get_token_buffer(src_token_idx);
+                auto recv_token_buffer = scaleout_recv_buffer.get_rank_buffer(scaleout_recv_buffer_rank_idx).get_token_buffer(src_token_idx);
+                // An orphan's token (a source at another position) returns to the proxy's relay rows, over the same rail
+                if constexpr (kNumRelaySlots > 0) {
+                    if (src_rank_idx % num_scaleup_ranks != scaleup_rank_idx) {
+                        const int stream = (src_rank_idx % num_scaleup_ranks) << 5 | src_scaleout_rank_idx;
+                        for (int v = 0; v < kNumRelaySlots; ++ v) {
+                            if (((topo.relay_host_slots >> v) & 1u) and topo.relay->host_streams[v][channel_idx] == stream)
+                                recv_token_buffer = relay_rows.get_rank_buffer(v).get_token_buffer(src_token_idx);
+                        }
+                    }
+                }
                 const auto send_token_buffer = src_scaleout_rank_idx == scaleout_rank_idx ?
                     recv_token_buffer :
                     scaleout_send_buffer.get_token_buffer(i);
@@ -761,7 +776,7 @@ adaptive_combine_impl(nv_bfloat16* x,
             ptx::tma_store_wait();
         __syncwarp();
         const auto kExpectedSignal = math::pack2<int, int64_t>(1, 0);
-        if (topo.is_scaleout_active(lane_idx) and ((incremental_combine_domains >> lane_idx) & 1u) == 0) {
+        if (topo.is_rail_active(lane_idx) and ((incremental_combine_domains >> lane_idx) & 1u) == 0) {
             transport.red_add_rel(channel_ready_atomic_buff, kExpectedSignal,
                                   topology::scaleout_peer<kNumMaxScaleupRanks>(topo, lane_idx));
         }
@@ -785,6 +800,15 @@ adaptive_combine_impl(nv_bfloat16* x,
                 }
                 return false;
             });
+        }
+        __syncwarp();
+
+        // A proxy hands the host's marker on to the orphan: the host's rows for it came before the marker, on this rail
+        if (kNumRelaySlots > 0 and lane_idx < kNumRelaySlots and ((topo.relay_proxy_slots >> lane_idx) & 1u)) {
+            if (const int stream = topo.relay->proxy_streams[lane_idx][channel_idx]; stream >= 0) {
+                transport.red_add_rel(ready_atomic_buff + channel_idx * topology::kNumMaxScaleoutRanksCap + (stream & 31), kExpectedSignal,
+                                      topology::scaleup_peer<kNumMaxScaleupRanks>(topo, stream >> 5));
+            }
         }
         __syncwarp();
     }

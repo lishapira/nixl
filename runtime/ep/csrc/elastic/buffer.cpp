@@ -38,7 +38,7 @@ buffer::buffer(int64_t num_buffer_bytes,
                int world_rank,
                int num_nixl_channels, const std::string& agent_name_prefix,
                int num_experts_per_rank, int num_launch_sms,
-               int emulated_nvlink_domain):
+               int emulated_nvlink_domain, int num_relay_slots):
     num_buffer_bytes(num_buffer_bytes),
     explicitly_destroy(explicitly_destroy),
     comm_stream(get_global_comm_stream()),
@@ -72,6 +72,13 @@ buffer::buffer(int64_t num_buffer_bytes,
     EP_HOST_ASSERT(static_cast<int64_t>(max_num_ranks) * num_experts_per_rank <= layout::WorkspaceLayout::kNumMaxExperts and
                    "The declared maximum world's physical expert slots exceed workspace capacity");
 
+    // Relay slots: spare source lanes after the domains (the workspace rows have `kNumMaxScaleoutRanksCap` lanes)
+    EP_HOST_ASSERT(0 <= num_relay_slots and num_relay_slots <= topology::kNumMaxRelaySlotsCap and
+                   (num_relay_slots == 0 or (max_num_scaleout_ranks > 1 and
+                                             max_num_scaleout_ranks + num_relay_slots <= topology::kNumMaxScaleoutRanksCap)) and
+                   "`num_relay_slots` must be from 0 through 8, 0 for one domain, and at most 32 with the domains");
+    this->num_relay_slots = num_relay_slots;
+
     // Create the transport: one symmetric region per rank, registered with this rank's agent
     // Symmetric memory layout: [[Workspace] GPU buffer]
     this->nixl_context = std::make_shared<nixl::NIXLEPContext>(
@@ -82,6 +89,9 @@ buffer::buffer(int64_t num_buffer_bytes,
     // Topology descriptor (`EPTopology`); Python derives its mode from the active domains.
     topology_tensor = torch::empty({static_cast<int64_t>(sizeof(topology::EPTopology))},
                                    torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
+    if (num_relay_slots > 0)
+        relay_table_tensor = torch::empty({static_cast<int64_t>(sizeof(topology::RelayTable))},
+                                          torch::TensorOptions().dtype(torch::kByte).device(torch::kCUDA));
 
     // Fixed device addresses let captured kernels use a newly activated rank mapping.
     rank_mapping_tensor = torch::empty({2, max_num_ranks}, torch::TensorOptions().dtype(torch::kInt).device(torch::kCUDA));
@@ -154,8 +164,15 @@ torch::Stream buffer::get_comm_stream() const {
     return comm_stream;
 }
 
+// Rank (d, k) of a descriptor; unequal domains check the domain's own mask (in the relay table's host copy)
+static bool is_slot_active(const topology::EPTopology& topo, const topology::RelayTable* relay, int d, int k) {
+    return relay != nullptr ? topo.is_scaleout_active(d) and relay->domain_masks[d].test(k) : topo.is_active(d, k);
+}
+
 void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::vector<uint64_t>& scaleup_mask_words,
-                                   const std::vector<int>& disconnect_ranks) {
+                                   const std::vector<int>& disconnect_ranks,
+                                   const std::vector<std::vector<uint64_t>>& domain_mask_words,
+                                   const std::vector<std::tuple<int, int, int, int, int>>& relay_routes) {
     EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
                    "Topology updates must run outside CUDA-graph capture, between launches");
     EP_HOST_ASSERT(scaleup_mask_words.size() <= static_cast<size_t>(topology::kNumScaleupMaskWords) and
@@ -163,12 +180,38 @@ void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::
     topology::ScaleupMask scaleup_mask = {};
     for (size_t i = 0; i < scaleup_mask_words.size(); ++ i)
         scaleup_mask.words[i] = scaleup_mask_words[i];
+
+    // Unequal domains: the next relay table, every domain's mask and this rank's routes (the same in every channel)
+    std::unique_ptr<topology::RelayTable> relay;
+    if (not domain_mask_words.empty()) {
+        EP_HOST_ASSERT(num_relay_slots > 0 and "Unequal NVLink domains need `num_relay_slots` > 0 at construction");
+        EP_HOST_ASSERT(domain_mask_words.size() <= static_cast<size_t>(max_num_scaleout_ranks) and "Too many domain masks");
+        relay = std::make_unique<topology::RelayTable>();
+        std::memset(relay.get(), 0xff, sizeof(topology::RelayTable));
+        for (int d = 0; d < topology::kNumMaxScaleoutRanksCap; ++ d) for (int i = 0; i < topology::kNumScaleupMaskWords; ++ i)
+            relay->domain_masks[d].words[i] = d < static_cast<int>(domain_mask_words.size()) and i < static_cast<int>(domain_mask_words[d].size()) ?
+                domain_mask_words[d][i] : 0;
+        const int self_slot = nixl_context->get_world_to_slot()[nixl_context->world_rank];
+        const int self_domain = self_slot / max_num_scaleup_ranks, self_position = self_slot % max_num_scaleup_ranks;
+        const auto fill = [](int16_t* row, int value) { std::fill_n(row, ::nixl::runtime::ep::kNumMaxChannels, static_cast<int16_t>(value)); };
+        for (const auto& [a, i, d, p, v]: relay_routes) {
+            EP_HOST_ASSERT(0 <= a and a < max_num_scaleout_ranks and 0 <= d and d < max_num_scaleout_ranks and 0 <= i and
+                           i < max_num_scaleup_ranks and 0 <= p and p < max_num_scaleup_ranks and 0 <= v and v < num_relay_slots and
+                           "Relay route outside the declared maximum world or relay slots");
+            if (a == self_domain and i == self_position)
+                fill(relay->orphan_routes[d], p << 5 | v);
+            if (a == self_domain and p == self_position)
+                fill(relay->proxy_streams[v], i << 5 | d);
+            if (d == self_domain and p == self_position)
+                fill(relay->host_streams[v], i << 5 | a);
+        }
+    }
     const bool inactive_retirement = not disconnect_ranks.empty() and not topology_host.is_active();
-    const auto next = inactive_retirement ? topology_host : make_topology(mode, scaleout_mask, scaleup_mask);
+    const auto next = inactive_retirement ? topology_host : make_topology(mode, scaleout_mask, scaleup_mask, relay.get());
     if (next.is_active())
         for (const int wr: disconnect_ranks) {
             const int slot = 0 <= wr and wr < max_num_ranks ? nixl_context->get_world_to_slot()[wr] : -1;
-            EP_HOST_ASSERT((slot < 0 or not next.is_active(slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks)) and
+            EP_HOST_ASSERT((slot < 0 or not is_slot_active(next, relay.get(), slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks)) and
                            "Disconnecting peers must be excluded from the requested active topology");
         }
     const auto stream = at::cuda::getCurrentCUDAStream();
@@ -182,10 +225,13 @@ void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::
         return;
 
     // The descriptor may already have changed if the stream dependency fails; do not expose a stale host mirror.
+    if (relay != nullptr)
+        relay_host = std::move(relay);
     nixl::mutate_transport_or_abort(nixl_context->world_rank, "topology update", [&] { publish_topology(next, stream); });
 }
 
-topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const {
+topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask,
+                                           const topology::RelayTable* relay) const {
     EP_HOST_ASSERT(mode == topology::kModeDirect or mode == topology::kModeHybrid);
     EP_HOST_ASSERT((max_num_scaleout_ranks > 1 or mode == topology::kModeDirect) and
                    "A buffer with max_num_scaleout_ranks=1 reserves no scale-out storage; use direct mode");
@@ -208,8 +254,29 @@ topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, con
     next.scaleout_mask = scaleout_mask;
     next.scaleup_mask = scaleup_mask;
     next.transport = nixl_context->get_device_context_ptr();
+    next.rail_mask = scaleout_mask;
     EP_HOST_ASSERT((mode == topology::kModeHybrid or next.num_active_scaleout_ranks() == 1) and
                    "Direct mode needs exactly one active NVLink domain");
+
+    // Unequal domains: our domain's own mask, the domains that have our position, and our relay roles from the table
+    if (relay != nullptr) {
+        next.scaleup_mask = relay->domain_masks[next.scaleout_rank_idx];
+        next.rail_mask = 0;
+        for (int d = 0; d < num_scaleout_ranks; ++ d) {
+            if (next.is_scaleout_active(d) and relay->domain_masks[d].test(next.scaleup_rank_idx))
+                next.rail_mask |= 1u << d;
+            if (relay->orphan_routes[d][0] >= 0)
+                next.relay_orphan_domains |= 1u << d;
+            EP_HOST_ASSERT((not next.is_active() or not next.is_scaleout_active(d) or ((next.rail_mask >> d) & 1u) or
+                            ((next.relay_orphan_domains >> d) & 1u)) and "An orphan has no relay route to a domain");
+        }
+        for (int v = 0; v < num_relay_slots; ++ v) {
+            next.relay_proxy_slots |= static_cast<uint32_t>(relay->proxy_streams[v][0] >= 0) << v;
+            next.relay_host_slots |= static_cast<uint32_t>(relay->host_streams[v][0] >= 0) << v;
+        }
+        next.num_relay_lanes = num_relay_slots;
+        next.relay = static_cast<const topology::RelayTable*>(relay_table_tensor.data_ptr());
+    }
 
     // An active rank requires every active peer in its logical membership; the transport chooses the endpoints.
     if (next.is_active()) {
@@ -219,7 +286,7 @@ topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, con
                 slot_to_world[world_to_slot[wr]] = wr;
         for (int d = 0; d < next.num_scaleout_ranks; ++ d) for (int k = 0; k < next.num_scaleup_ranks; ++ k) {
             const int wr = slot_to_world[d * max_num_scaleup_ranks + k];
-            if (next.is_active(d, k) and (wr < 0 or not nixl_context->is_connected(wr)))
+            if (is_slot_active(next, relay, d, k) and (wr < 0 or not nixl_context->is_connected(wr)))
                 EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d requests domain %d, position %d without a connected peer: call `connect_ranks` first", nixl_context->world_rank, d, k));
         }
     }
@@ -237,6 +304,9 @@ void buffer::publish_topology(const topology::EPTopology& next, const at::cuda::
     CUDA_RUNTIME_CHECK(cudaMemcpyAsync(rank_mapping_tensor.data_ptr(), committed_rank_maps.data(),
                                        2 * max_num_ranks * sizeof(int), cudaMemcpyHostToDevice, stream));
     topology_host = next;
+    if (next.relay != nullptr)
+        CUDA_RUNTIME_CHECK(cudaMemcpyAsync(relay_table_tensor.data_ptr(), relay_host.get(), sizeof(topology::RelayTable),
+                                           cudaMemcpyHostToDevice, stream));
     CUDA_RUNTIME_CHECK(cudaMemcpyAsync(topology_tensor.data_ptr(), &topology_host, sizeof(topology::EPTopology),
                                        cudaMemcpyHostToDevice, stream));
     stream_wait(comm_stream, stream);
@@ -257,7 +327,8 @@ std::vector<int> buffer::get_active_ranks() const {
     std::vector<int> active;
     for (int wr = 0; wr < max_num_ranks; ++ wr) {
         const int slot = committed_rank_maps[wr];
-        if (slot >= 0 and topology_host.is_active(slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks))
+        if (slot >= 0 and is_slot_active(topology_host, topology_host.relay != nullptr ? relay_host.get() : nullptr,
+                                         slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks))
             active.push_back(wr);
     }
     return active;
@@ -460,19 +531,33 @@ int buffer::get_max_num_fp8_sf_packs(int hidden) {
 
 std::tuple<int64_t, int64_t> buffer::get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                                             bool allow_multiple_reduction, bool use_fp8_dispatch,
-                                                            int num_scaleout_ranks, int num_scaleup_ranks) {
+                                                            int num_scaleout_ranks, int num_scaleup_ranks,
+                                                            int num_relay_slots) {
     const auto elem_size = use_fp8_dispatch ? sizeof(__nv_fp8_e4m3) : sizeof(nv_bfloat16);
     const auto num_sf_packs = use_fp8_dispatch ? get_max_num_fp8_sf_packs(hidden) : 0;
     const auto [num_dispatch_recv_bytes, num_dispatch_send_bytes] = get_dispatch_buffer_size(
-        num_max_tokens_per_rank, hidden * elem_size, num_sf_packs, num_topk, num_scaleout_ranks, num_scaleup_ranks);
+        num_max_tokens_per_rank, hidden * elem_size, num_sf_packs, num_topk, num_scaleout_ranks + num_relay_slots, num_scaleup_ranks);
     const auto [num_combine_recv_bytes, num_combine_send_bytes] = get_combine_buffer_size(
-        num_max_tokens_per_rank, hidden, num_topk, num_scaleout_ranks, num_scaleup_ranks, allow_multiple_reduction);
-    return {std::max(num_dispatch_recv_bytes, num_combine_recv_bytes), std::max(num_dispatch_send_bytes, num_combine_send_bytes)};
+        num_max_tokens_per_rank, hidden, num_topk, num_scaleout_ranks + num_relay_slots, num_scaleup_ranks, allow_multiple_reduction);
+    return {std::max(num_dispatch_recv_bytes, num_combine_recv_bytes), std::max(num_dispatch_send_bytes, num_combine_send_bytes) +
+            get_relay_buffer_size(num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, num_relay_slots)};
+}
+
+int64_t buffer::get_relay_buffer_size(int num_max_tokens_per_rank, int hidden, int num_topk,
+                                      bool use_fp8_dispatch, int num_relay_slots) {
+    const auto elem_size = use_fp8_dispatch ? sizeof(__nv_fp8_e4m3) : sizeof(nv_bfloat16);
+    const auto num_sf_packs = use_fp8_dispatch ? get_max_num_fp8_sf_packs(hidden) : 0;
+    const auto staging = layout::BufferLayout<false>(
+        get_dispatch_token_layout(hidden * elem_size, num_sf_packs, num_topk), num_relay_slots,
+        /* num_channels * num_max_tokens_per_channel */ num_max_tokens_per_rank + adaptive::kNumMaxChannels);
+    const auto relay_rows = layout::BufferLayout<false>(get_combine_token_layout(hidden), num_relay_slots, num_max_tokens_per_rank);
+    return std::max(staging.get_num_bytes(), relay_rows.get_num_bytes());
 }
 
 int64_t buffer::get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const {
     const auto [num_recv_bytes, num_send_bytes] = get_buffer_arena_sizes(
-        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
+        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks,
+        num_relay_slots);
     EP_HOST_ASSERT(num_recv_bytes + num_send_bytes <= num_buffer_bytes);
     return num_buffer_bytes - num_send_bytes;
 }
@@ -481,7 +566,8 @@ int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_sc
                                       int num_max_tokens_per_rank, int hidden,
                                       int num_topk,
                                       bool use_fp8_dispatch,
-                                      bool allow_multiple_reduction) {
+                                      bool allow_multiple_reduction,
+                                      int num_relay_slots) {
     EP_HOST_ASSERT(num_max_tokens_per_rank > 0 and hidden > 0);
 
     // The worst case SF bytes must be less than the main part
@@ -489,7 +575,8 @@ int64_t buffer::calculate_buffer_size(int max_num_scaleout_ranks, int max_num_sc
 
     // Separate receive and send arenas, shared by dispatch and combine, aligned to 2 MB
     const auto [num_recv_bytes, num_send_bytes] = get_buffer_arena_sizes(
-        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks);
+        num_max_tokens_per_rank, hidden, num_topk, allow_multiple_reduction, use_fp8_dispatch, max_num_scaleout_ranks, max_num_scaleup_ranks,
+        num_relay_slots);
     return math::align(num_recv_bytes + num_send_bytes, kNumAlignmentBytes);
 }
 
@@ -627,11 +714,11 @@ buffer::dispatch(const torch::Tensor& x,
     const bool needs_forwarding = max_num_scaleout_ranks > 1;
     const auto num_max_tokens_per_channel = math::ceil_div(num_max_tokens_per_rank, num_channels);
     const int64_t max_linked_list_len = needs_forwarding ? static_cast<int64_t>(num_channels) *
-        (static_cast<int64_t>(max_num_scaleout_ranks) * num_max_tokens_per_channel + 1) : 0;
+        (static_cast<int64_t>(max_num_scaleout_ranks + num_relay_slots) * num_max_tokens_per_channel + 1) : 0;
 
     // Forwarded token [channel, token]: source rank/token (0), chunk-end flag (1),
     // top-k scale-up peers (2:2+topk), then their destination slots (2+topk:).
-    const auto num_max_forwarded_tokens = needs_forwarding ? topo.num_scaleout_ranks * num_max_tokens_per_channel + 1 : 0;
+    const auto num_max_forwarded_tokens = needs_forwarding ? (topo.num_scaleout_ranks + topo.num_relay_lanes) * num_max_tokens_per_channel + 1 : 0;
     const auto num_forward_metadata_dims = 2 + num_topk * 2;
     auto token_metadata_at_forward = alloc_flat(
         max_linked_list_len * num_forward_metadata_dims,
@@ -655,6 +742,8 @@ buffer::dispatch(const torch::Tensor& x,
 
     // Check buffer size
     const auto send_buffer_offset = get_send_buffer_offset(num_max_tokens_per_rank, hidden, num_topk);
+    const auto relay_buffer = math::advance_ptr(buffer_ptr, num_buffer_bytes - get_relay_buffer_size(
+        num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, num_relay_slots));
 
     // Ready and clean host workspace for this round
     const auto host_workspace_layout = layout::WorkspaceLayout(host_workspace);
@@ -693,7 +782,7 @@ buffer::dispatch(const torch::Tensor& x,
                     num_hidden_bytes,
                     num_sf_packs, sf_token_stride, sf_hidden_stride,
                     num_experts_per_rank, num_topk, expert_alignment,
-                    buffer_ptr, math::advance_ptr(buffer_ptr, send_buffer_offset),
+                    buffer_ptr, math::advance_ptr(buffer_ptr, send_buffer_offset), relay_buffer,
                     host_workspace,
                     get_topology_ptr(),
                     max_num_scaleout_ranks, max_num_scaleup_ranks,
@@ -701,6 +790,7 @@ buffer::dispatch(const torch::Tensor& x,
                     num_channels_per_sm,
                     num_smem_bytes,
                     num_gpu_timeout_cycles,
+                    num_relay_slots,
                     do_cpu_sync,
                     comm_stream);
 
@@ -931,6 +1021,11 @@ buffer::combine(const torch::Tensor& x,
 
     // Check buffer size
     const auto send_buffer_offset = get_send_buffer_offset(num_max_tokens_per_rank, hidden, num_topk);
+    const auto relay_buffer = math::advance_ptr(buffer_ptr, num_buffer_bytes - get_relay_buffer_size(
+        num_max_tokens_per_rank, hidden, num_topk, use_fp8_dispatch, num_relay_slots));
+    EP_HOST_ASSERT((topo.relay == nullptr or (allow_multiple_reduction and topo.num_scaleup_ranks <= num_topk and
+                                              topo.num_scaleout_ranks <= num_topk)) and
+                   "Unequal NVLink domains need `allow_multiple_reduction` and at most `num_topk` positions and domains");
 
     // The forwarding metadata of the dispatch handle
     // The token metadata during forward
@@ -940,7 +1035,7 @@ buffer::combine(const torch::Tensor& x,
                    "Invalid dispatch handle channel count");
     const int num_channels_per_sm = num_channels_ / num_launch_sms;
     const auto num_max_tokens_per_channel = math::ceil_div(num_max_tokens_per_rank, num_channels_);
-    const auto num_max_forwarded_tokens = max_num_scaleout_ranks > 1 ? topo.num_scaleout_ranks * num_max_tokens_per_channel + 1 : 0;
+    const auto num_max_forwarded_tokens = max_num_scaleout_ranks > 1 ? (topo.num_scaleout_ranks + topo.num_relay_lanes) * num_max_tokens_per_channel + 1 : 0;
     const int num_channels = num_channels_;
     int* token_metadata_at_forward_ptr = token_metadata_at_forward.data_ptr<int>();
     EP_HOST_ASSERT(d1 == num_max_forwarded_tokens);
@@ -979,11 +1074,12 @@ buffer::combine(const torch::Tensor& x,
         psum_num_recv_tokens_per_scaleup_rank.data_ptr<int>(),
         token_metadata_at_forward_ptr,
         channel_linked_list_ptr,
-        buffer_ptr, math::advance_ptr(buffer_ptr, send_buffer_offset),
+        buffer_ptr, math::advance_ptr(buffer_ptr, send_buffer_offset), relay_buffer,
         get_topology_ptr(),
         recv_count_is_exact ? num_reduced_tokens : -1, num_combined_tokens, num_max_tokens_per_rank,
         hidden, num_topk,
         num_gpu_timeout_cycles,
+        num_relay_slots,
         max_num_scaleout_ranks == 1, max_num_scaleup_ranks,
         num_launch_sms,
         num_channels_per_sm,
@@ -1002,7 +1098,8 @@ buffer::combine(const torch::Tensor& x,
                                    hidden,
                                    num_experts_per_rank, num_topk,
                                    num_gpu_timeout_cycles,
-                                   buffer_ptr,
+                                   num_relay_slots,
+                                   buffer_ptr, relay_buffer,
                                    bias_ptrs[0], bias_ptrs[1],
                                    get_topology_ptr(),
                                    jit::device_runtime->get_num_sms(), num_launch_sms,
@@ -1034,7 +1131,7 @@ void register_apis(pybind11::module_& m) {
         .def("current_stream_wait", &EventHandle::current_stream_wait);
 
     pybind11::class_<buffer>(m, "ElasticBuffer")
-        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int>())
+        .def(pybind11::init<int64_t, bool, bool, bool, int, int, bool, int, int, int, int, std::string, int, int, int, int>())
         .def("destroy", &buffer::destroy)
         .def("get_comm_stream", &buffer::get_comm_stream)
         .def("update_topology_masks", &buffer::update_topology_masks)

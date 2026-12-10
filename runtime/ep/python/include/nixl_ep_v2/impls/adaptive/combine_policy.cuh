@@ -14,7 +14,8 @@ constexpr int kDispatchFinished = 1;
 constexpr int kDispatchIncrementalCombine = 2;
 
 __forceinline__ __device__ __host__ bool use_incremental(const topology::EPTopology& topo, const int num_tokens) {
-    return topo.mode == topology::kModeHybrid and topo.num_active_scaleout_ranks() > 1 and num_tokens <= kMaxIncrementalTokens;
+    return topo.mode == topology::kModeHybrid and topo.num_active_scaleout_ranks() > 1 and num_tokens <= kMaxIncrementalTokens and
+           topo.relay == nullptr;
 }
 
 // The low word of dispatch's packed tail carries completion and the source's combine policy.

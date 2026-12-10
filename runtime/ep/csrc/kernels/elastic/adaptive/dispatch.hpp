@@ -26,6 +26,7 @@ public:
         int num_hidden_bytes, num_sf_packs;
         int num_experts_per_rank, num_topk, expert_alignment;
         int64_t num_timeout_cycles;
+        int num_relay_slots;
 
         // Parameters
         void* x; sf_pack_t* sf; topk_idx_t* topk_idx; float* topk_weights;
@@ -37,7 +38,7 @@ public:
         int* token_metadata_at_forward;
         int num_tokens;
         int sf_token_stride, sf_hidden_stride;
-        void* buffer; void* send_buffer;
+        void* buffer; void* send_buffer; void* relay_buffer;
         void* mapped_host_workspace;
         const topology::EPTopology* topology;
         int num_max_tokens_per_rank;
@@ -52,7 +53,7 @@ public:
 using namespace nixl::runtime::ep::elastic::adaptive;
 
 static void __instantiate_kernel() {
-    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
+    auto ptr = reinterpret_cast<void*>(&adaptive_dispatch_impl<%s, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d>);
 }
 )",
             args.do_cpu_sync ? "true" : "false",
@@ -61,7 +62,7 @@ static void __instantiate_kernel() {
             args.num_max_scaleout_ranks, args.num_max_scaleup_ranks,
             args.num_hidden_bytes, args.num_sf_packs,
             args.num_experts_per_rank, args.num_topk, args.expert_alignment,
-            args.num_timeout_cycles);
+            args.num_timeout_cycles, args.num_relay_slots);
     }
 
     static void launch_impl(jit::KernelHandle kernel, const jit::LaunchConfigHandle& config, Args args) {
@@ -76,7 +77,7 @@ static void __instantiate_kernel() {
             args.token_metadata_at_forward,
             args.num_tokens,
             args.sf_token_stride, args.sf_hidden_stride,
-            args.buffer, args.send_buffer,
+            args.buffer, args.send_buffer, args.relay_buffer,
             args.mapped_host_workspace,
             args.topology,
             args.num_max_tokens_per_rank));
@@ -133,7 +134,7 @@ static void launch_dispatch(void* x, void* sf,
                             int num_hidden_bytes,
                             int num_sf_packs, int sf_token_stride, int sf_hidden_stride,
                             int num_experts_per_rank, int num_topk, int expert_alignment,
-                            void* buffer, void* send_buffer,
+                            void* buffer, void* send_buffer, void* relay_buffer,
                             void* mapped_host_workspace,
                             const topology::EPTopology* topology,
                             int num_max_scaleout_ranks, int num_max_scaleup_ranks,
@@ -141,6 +142,7 @@ static void launch_dispatch(void* x, void* sf,
                             int num_channels_per_sm,
                             int num_smem_bytes,
                             int64_t num_timeout_cycles,
+                            int num_relay_slots,
                             bool do_cpu_sync,
                             const at::cuda::CUDAStream& stream) {
     // Notify warps, then the scale-out and forward warps: each channel owns one warp of each kind
@@ -154,6 +156,7 @@ static void launch_dispatch(void* x, void* sf,
         .num_hidden_bytes = num_hidden_bytes, .num_sf_packs = num_sf_packs,
         .num_experts_per_rank = num_experts_per_rank, .num_topk = num_topk, .expert_alignment = expert_alignment,
         .num_timeout_cycles = num_timeout_cycles,
+        .num_relay_slots = num_relay_slots,
         .x = x, .sf = static_cast<sf_pack_t*>(sf), .topk_idx = topk_idx, .topk_weights = topk_weights,
         .copied_topk_idx = copied_topk_idx,
         .cumulative_local_expert_recv_stats = cumulative_local_expert_recv_stats,
@@ -163,7 +166,7 @@ static void launch_dispatch(void* x, void* sf,
         .token_metadata_at_forward = token_metadata_at_forward,
         .num_tokens = num_tokens,
         .sf_token_stride = sf_token_stride, .sf_hidden_stride = sf_hidden_stride,
-        .buffer = buffer, .send_buffer = send_buffer,
+        .buffer = buffer, .send_buffer = send_buffer, .relay_buffer = relay_buffer,
         .mapped_host_workspace = mapped_host_workspace,
         .topology = topology,
         .num_max_tokens_per_rank = num_max_tokens_per_rank,

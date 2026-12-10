@@ -120,7 +120,7 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
     const int num_ranks = scaleout_leg ? topo.num_scaleout_ranks : topo.num_scaleup_ranks;
     EP_STATIC_ASSERT(kNumMaxScaleupRanks <= kNumThreads and topology::kNumMaxScaleoutRanksCap <= kNumThreads, "Insufficient threads for one arrival per peer");
     if (thread_idx < num_ranks) {
-        const bool active = scaleout_leg ? topo.is_scaleout_active(thread_idx) : topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, thread_idx);
+        const bool active = scaleout_leg ? topo.is_rail_active(thread_idx) : topology::is_scaleup_active<kNumMaxScaleupRanks>(topo, thread_idx);
         const int world_rank = scaleout_leg ?
             topology::scaleout_peer<kNumMaxScaleupRanks>(topo, thread_idx) :
             topology::scaleup_peer<kNumMaxScaleupRanks>(topo, thread_idx);
@@ -163,7 +163,8 @@ __device__ __forceinline__ void gpu_barrier_rt(const nixl::NIXLDeviceContext& ct
                                                const layout::WorkspaceLayout& workspace,
                                                const topology::EPTopology& topo,
                                                int sm_idx, int thread_idx,
-                                               bool do_scaleout = true) {
+                                               bool do_scaleout = true,
+                                               Leg first_leg = Leg::kScaleup) {
     // A general TMA store wait to prevent proxy memory issues
     if constexpr (kFlushStores) {
         ptx::tma_store_commit();
@@ -187,7 +188,14 @@ __device__ __forceinline__ void gpu_barrier_rt(const nixl::NIXLDeviceContext& ct
         peer_barrier_leg_rt<kNumThreads, kNumTimeoutCycles, kTag, kNumMaxScaleupRanks>(
             barrier_transport, workspace, topo, which, thread_idx);
     };
-    if (do_scaleup and do_scaleout) {
+    if (do_scaleup and do_scaleout and topo.relay != nullptr) {
+        // Unequal domains: the legs in turn, so the second leg's arrivals also certify the first leg's peers (an
+        // orphan and its host share no leg; the caller's first leg covers the relay area's reuse)
+        if (sm_idx == 0) {
+            leg(first_leg);
+            leg(first_leg == Leg::kScaleup ? Leg::kScaleout : Leg::kScaleup);
+        }
+    } else if (do_scaleup and do_scaleout) {
         if (sm_idx == 0)
             leg(Leg::kScaleup);
         else if (sm_idx == 1)

@@ -35,7 +35,7 @@ public:
            int world_rank,
            int num_nixl_channels, const std::string& agent_name_prefix,
            int num_experts_per_rank, int num_launch_sms,
-           int emulated_nvlink_domain);
+           int emulated_nvlink_domain, int num_relay_slots);
 
     ~buffer() noexcept;
 
@@ -46,9 +46,13 @@ public:
     // ---- Topology descriptor (`EPTopology`) ----
     // Validate the new world before activating prepared views and publishing it to the device.
 
-    // Python-facing: the position mask as 64-bit words, least significant first (missing words are zero)
+    // Python-facing: the position mask as 64-bit words, least significant first (missing words are zero).
+    // Unequal domains: the position mask is the union of all, and each domain's mask (as words) and the relay routes
+    // `(domain, position, destination domain, proxy position, slot)` follow; both are empty when the domains are equal
     void update_topology_masks(int mode, uint32_t scaleout_mask, const std::vector<uint64_t>& scaleup_mask_words,
-                               const std::vector<int>& disconnect_ranks);
+                               const std::vector<int>& disconnect_ranks,
+                               const std::vector<std::vector<uint64_t>>& domain_mask_words,
+                               const std::vector<std::tuple<int, int, int, int, int>>& relay_routes);
 
     int get_mode() const;
 
@@ -104,9 +108,15 @@ public:
 
     // Dispatch and combine share RECEIVE at the start and SEND at the end, each sized for the larger requirement.
     // A declared one-domain maximum needs only scale-up RECEIVE storage.
+    // With relay slots, the source lanes are `num_scaleout_ranks + num_relay_slots` and SEND ends with the relay area
     static std::tuple<int64_t, int64_t> get_buffer_arena_sizes(int num_max_tokens_per_rank, int hidden, int num_topk,
                                                                bool allow_multiple_reduction, bool use_fp8_dispatch,
-                                                               int num_scaleout_ranks, int num_scaleup_ranks);
+                                                               int num_scaleout_ranks, int num_scaleup_ranks,
+                                                               int num_relay_slots);
+
+    // The relay area (unequal domains): per relay slot, a proxy's staging (dispatch) or relay rows (combine)
+    static int64_t get_relay_buffer_size(int num_max_tokens_per_rank, int hidden, int num_topk,
+                                         bool use_fp8_dispatch, int num_relay_slots);
 
     int64_t get_send_buffer_offset(int num_max_tokens_per_rank, int hidden, int num_topk) const;
 
@@ -115,7 +125,8 @@ public:
                                          int num_max_tokens_per_rank, int hidden,
                                          int num_topk,
                                          bool use_fp8_dispatch,
-                                         bool allow_multiple_reduction);
+                                         bool allow_multiple_reduction,
+                                         int num_relay_slots);
 
     std::tuple<torch::Tensor, std::optional<torch::Tensor>,
                std::optional<torch::Tensor>, std::optional<torch::Tensor>,
@@ -162,7 +173,9 @@ public:
     static constexpr int64_t kNumAlignmentBytes = 2097152;
 
 private:
-    topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
+    // `relay` (unequal domains): the next relay table's host copy; `scaleup_mask` is then the union of the domains' masks
+    topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask,
+                                       const topology::RelayTable* relay = nullptr) const;
 
     void publish_topology(const topology::EPTopology& next, const at::cuda::CUDAStream& stream);
 
@@ -213,6 +226,10 @@ private:
     torch::Tensor topology_tensor, rank_mapping_tensor;
     std::vector<int> committed_rank_maps;  // world-to-slot followed by slot-to-world
     topology::EPTopology topology_host;
+    // Relay slots per rank (unequal domains, 0 = equal only) and the relay table (`RelayTable`, + host mirror)
+    int num_relay_slots = 0;
+    torch::Tensor relay_table_tensor;
+    std::unique_ptr<topology::RelayTable> relay_host;
 };
 
 void register_apis(pybind11::module_& m);

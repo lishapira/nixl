@@ -60,6 +60,8 @@ struct ScaleupMask {
     }
 };
 
+struct RelayTable;
+
 // Kernel mode, decided by the host from the world's NVLink domains (never a user input)
 enum Mode : int {
     kModeDirect = 0,  // a single NVLink domain
@@ -85,9 +87,20 @@ struct alignas(128) EPTopology {
     ScaleupMask scaleup_mask;
     // The transport context (memory views, p2p pointers, channels): loaded from here, so a change of peers needs no re-capture
     const nixl::NIXLDeviceContext* transport;
+    // Unequal domains (`relay` non-null): `scaleup_mask` is our domain's, `num_scaleup_ranks` the extent of all
+    // domains' masks, `rail_mask` the active domains that have our position; the relay masks are our relay slots
+    // (bit v) as a proxy or a host, and the domains we reach through a proxy. Equal: `rail_mask == scaleout_mask`
+    uint32_t rail_mask;
+    uint32_t relay_orphan_domains, relay_proxy_slots, relay_host_slots;
+    int num_relay_lanes;
+    const RelayTable* relay;
 
     __device__ __host__ __forceinline__ bool is_scaleout_active(int idx) const {
         return idx >= 0 and idx < num_scaleout_ranks and ((scaleout_mask >> idx) & 1u);
+    }
+
+    __device__ __host__ __forceinline__ bool is_rail_active(int idx) const {
+        return idx >= 0 and idx < num_scaleout_ranks and ((rail_mask >> idx) & 1u);
     }
 
     // The range check is `ScaleupMask::test`'s: bits at or beyond the extent `num_scaleup_ranks` are zero by construction
@@ -124,12 +137,31 @@ struct alignas(128) EPTopology {
 };
 static_assert(sizeof(EPTopology) == 128, "The topology descriptor is one 128-byte line");
 
+// Unequal domains: an orphan (A, i) reaches a domain D without position i through its proxy (A, p) and the host
+// (D, p), on relay slot v of both (the host's spare lane `num_scaleout_ranks + v`). Each rank's table holds every
+// domain's mask and its own routes, per channel; unused entries are -1
+constexpr int kNumMaxRelaySlotsCap = 8;
+struct RelayTable {
+    ScaleupMask domain_masks[kNumMaxScaleoutRanksCap];
+    int16_t orphan_routes[kNumMaxScaleoutRanksCap][::nixl::runtime::ep::kNumMaxChannels];   // [D][c]: `p << 5 | v`
+    int16_t proxy_streams[kNumMaxRelaySlotsCap][::nixl::runtime::ep::kNumMaxChannels];      // [v][c]: `i << 5 | D`
+    int16_t host_streams[kNumMaxRelaySlotsCap][::nixl::runtime::ep::kNumMaxChannels];       // [v][c]: `i << 5 | A`
+};
+
 // Membership specialised on the declared maximum: with at most 64 positions only word 0 can hold an active bit (per token and lane)
 template <int kNumMaxScaleupRanks>
 __device__ __forceinline__ bool is_scaleup_active(const EPTopology& topo, int idx) {
     if constexpr (kNumMaxScaleupRanks <= 64)
         return idx >= 0 and idx < topo.num_scaleup_ranks and ((topo.scaleup_mask.words[0] >> idx) & 1ull);
     return topo.is_scaleup_active(idx);
+}
+
+// Position `k` of active domain `d`: the domain's own mask when the domains are unequal
+template <int kNumMaxScaleupRanks>
+__device__ __forceinline__ bool is_domain_position_active(const EPTopology& topo, int d, int k) {
+    if (topo.relay != nullptr)
+        return k >= 0 and k < kNumMaxScaleupRanksCap and ((topo.relay->domain_masks[d].words[k >> 6] >> (k & 63)) & 1ull);
+    return is_scaleup_active<kNumMaxScaleupRanks>(topo, k);
 }
 
 template <int kNumMaxScaleupRanks>
@@ -159,7 +191,7 @@ __device__ __forceinline__ int world_expert_to_extent(const EPTopology& topo, in
         return -1;
     const int domain = slot / kNumMaxScaleupRanks, position = slot % kNumMaxScaleupRanks;
     // Check before changing strides: an inactive position must not alias a rank in another domain.
-    if (not topo.is_scaleout_active(domain) or not is_scaleup_active<kNumMaxScaleupRanks>(topo, position))
+    if (not topo.is_scaleout_active(domain) or not is_domain_position_active<kNumMaxScaleupRanks>(topo, domain, position))
         return -1;
     return (domain * topo.num_scaleup_ranks + position) * kNumExpertsPerRank + expert_idx % kNumExpertsPerRank;
 }
@@ -193,6 +225,12 @@ __device__ __forceinline__ EPTopology load(const EPTopology* ptr) {
     for (int i = 0; i < kNumScaleupMaskWords; ++ i)
         topo.scaleup_mask.words[i] = __ldg(&ptr->scaleup_mask.words[i]);
     topo.transport = ptx::ldg_ptr(&ptr->transport);
+    topo.rail_mask = __ldg(&ptr->rail_mask);
+    topo.relay_orphan_domains = __ldg(&ptr->relay_orphan_domains);
+    topo.relay_proxy_slots = __ldg(&ptr->relay_proxy_slots);
+    topo.relay_host_slots = __ldg(&ptr->relay_host_slots);
+    topo.num_relay_lanes = __ldg(&ptr->num_relay_lanes);
+    topo.relay = ptx::ldg_ptr(&ptr->relay);
     return topo;
 #else
     return *ptr;
