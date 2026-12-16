@@ -109,7 +109,7 @@ enum class Leg { kScaleup, kScaleout };
 
 // One leg of the per-peer barrier, run by the calling block: thread `t` arrives on peer position `t` of the leg (a scale-up
 // position of our domain, or a domain at our position) by incrementing the peer's arrival word for us, then
-// waits until our word for the peer reaches the same count. Masked peers are skipped; nothing is reset on a mask change (a connect restarts a pair's words, host side).
+// waits until our word for the peer reaches the same count. Masked peers are skipped; nothing is reset on a mask change (a connect or `clean_mask_buffer` restarts a pair's words, host side).
 template <int kNumThreads, int64_t kNumTimeoutCycles, int kTag, int kNumMaxScaleupRanks,
           bool kWaitForLocalCompletion = false>
 __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& transport,
@@ -156,7 +156,8 @@ __device__ __forceinline__ void peer_barrier_leg_rt(const nixl::NIXLTransport& t
 
 // Direct peers exchange READY (+1) at entry and ARRIVED (+1) after outgoing stores. A combine into separate rows
 // skips READY for a peer whose previous direct dispatch ARRIVED proves that its preceding reduction finished.
-// Hybrid barriers advance by one. Only reconnect resets the pair's signal, expectation and dispatch marker.
+// Hybrid barriers advance by one. Only reconnect and `clean_mask_buffer` reset the pair's signal, expectation and
+// dispatch marker.
 template <int64_t kNumTimeoutCycles, int kTag>
 __device__ __forceinline__ void peer_signal_wait_rt(const layout::WorkspaceLayout& workspace, const topology::EPTopology& topo,
                                                      int pos, int world_rank, int64_t threshold,

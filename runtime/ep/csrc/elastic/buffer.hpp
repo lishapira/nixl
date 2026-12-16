@@ -76,6 +76,15 @@ public:
 
     std::vector<int> get_connected_ranks() const;
 
+    // ---- Fault mask ----
+    // One int per world rank, 1 if masked: every inactive rank is masked and this rank never is.
+    void update_mask_buffer(int rank, bool mask);
+
+    void query_mask_buffer(const torch::Tensor& mask_status) const;
+
+    // With every rank quiet: the mask follows the committed topology and the per-peer counters restart from zero.
+    void clean_mask_buffer();
+
     // One isolated pair or graph replay between reads; synchronization and reset are diagnostic-only.
     std::tuple<torch::Tensor, std::vector<std::string>> read_profile() const;
 
@@ -197,6 +206,10 @@ private:
 
     // The committed topology descriptor of an active rank: `dispatch` / `combine` refuse a rank outside the committed world
     const topology::EPTopology& active_rank_topology() const;
+
+    bool is_committed_active(int world_rank) const;
+
+    void write_mask(int world_rank, bool mask, const at::cuda::CUDAStream& stream) const;
 
     // Registered region: [workspace][communication buffer, including optional direct combine tail][zero-copy output slots].
     BufferSizes buffer_sizes{};
