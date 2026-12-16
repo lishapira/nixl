@@ -14,7 +14,7 @@
 namespace nixl::runtime::ep::elastic::layout {
 
 // The control region of the symmetric buffer: every word a peer may write is zero at rest (each kernel zeroes what it
-// used), except combine readiness, monotonic per-peer barriers and dispatch eligibility flags
+// used), except combine readiness, monotonic per-peer barriers and dispatch eligibility flags; the fault mask is local
 struct WorkspaceLayout {
     void* workspace;
 
@@ -55,12 +55,15 @@ struct WorkspaceLayout {
     static constexpr int64_t kNumZeroCopyCountBytes = static_cast<int64_t>(topology::kNumMaxScaleupRanksCap) *
                                                     topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
     static constexpr int64_t kNumZeroCopyBaseBytes = topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
+    // Fault mask: one int per world rank
+    static constexpr int64_t kNumMaskBytes = topology::kNumMaxRanksCap * sizeof(int);
 
     static int64_t get_num_bytes() {
         return kNumHostBytes + kNumScaleupAtomicCounterBytes +
                kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
                kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
-               kNumDispatchFlagsBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes + kNumPeerBarrierRowBytes;
+               kNumDispatchFlagsBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes + kNumPeerBarrierRowBytes +
+               kNumMaskBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -166,6 +169,11 @@ struct WorkspaceLayout {
     // Local next epoch covered by this peer's last direct dispatch ARRIVED; zero before its first dispatch.
     __forceinline__ __device__ __host__ int64_t* get_dispatch_arrived_epoch_ptr(int world_rank) const {
         return math::advance_ptr<int64_t>(get_zero_copy_base_ptr(0), kNumZeroCopyBaseBytes) + world_rank;
+    }
+
+    // Local fault mask: 1 masks the world rank; every inactive rank is masked, this rank never is
+    __forceinline__ __device__ __host__ int* get_mask_ptr(int world_rank) const {
+        return math::advance_ptr<int>(get_dispatch_arrived_epoch_ptr(0), kNumPeerBarrierRowBytes) + world_rank;
     }
 };
 

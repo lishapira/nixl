@@ -102,6 +102,12 @@ buffer::buffer(bool allow_multiple_reduction,
     zero_copy_base = static_cast<uint8_t*>(buffer_ptr) + buffer_sizes.arena_bytes();
     CUDA_RUNTIME_CHECK(cudaMemset(workspace, 0, num_workspace_bytes));
 
+    // Fault mask of the initial topology, this rank alone: every peer is masked
+    std::vector<int> initial_mask(max_num_ranks, 1);
+    initial_mask[world_rank] = 0;
+    CUDA_RUNTIME_CHECK(cudaMemcpy(layout::WorkspaceLayout(workspace).get_mask_ptr(0), initial_mask.data(),
+                                  max_num_ranks * sizeof(int), cudaMemcpyHostToDevice));
+
     if (jit::Compiler::profiling_enabled()) {
         const auto workspace_layout = layout::WorkspaceLayout(workspace);
         const int num_blocks = std::max(num_launch_sms, jit::device_runtime->get_num_sms());
@@ -176,6 +182,24 @@ void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::
                            "Disconnecting peers must be excluded from the requested active topology");
         }
     const auto stream = at::cuda::getCurrentCUDAStream();
+    const auto& world_to_slot = nixl_context->get_world_to_slot();
+    const auto is_next_active = [&](int wr) {
+        const int slot = world_to_slot[wr];
+        return slot >= 0 and next.is_active(slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks);
+    };
+    // Hybrid kernels do not use the fault mask, so no rank that stays active may be masked
+    if (not inactive_retirement and next.mode == topology::kModeHybrid) {
+        std::vector<int> mask(max_num_ranks);
+        stream_wait(stream, comm_stream);
+        CUDA_RUNTIME_CHECK(cudaMemcpyAsync(mask.data(), layout::WorkspaceLayout(workspace).get_mask_ptr(0),
+                                           max_num_ranks * sizeof(int), cudaMemcpyDeviceToHost, stream));
+        CUDA_RUNTIME_CHECK(cudaStreamSynchronize(stream));
+        for (int wr = 0; wr < max_num_ranks; ++ wr)
+            if (mask[wr] != 0 and is_committed_active(wr) and is_next_active(wr))
+                EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: cannot enter hybrid mode while active rank %d is masked "
+                                                    "(hybrid kernels do not use the mask): leave it out with "
+                                                    "`set_active_ranks` first", nixl_context->world_rank, wr));
+    }
     // Activate prepared transport views before publishing the topology.
     if (disconnect_ranks.empty())
         nixl_context->commit(next, stream);
@@ -186,7 +210,13 @@ void buffer::update_topology_masks(int mode, uint32_t scaleout_mask, const std::
         return;
 
     // The descriptor may already have changed if the stream dependency fails; do not expose a stale host mirror.
-    nixl::mutate_transport_or_abort(nixl_context->world_rank, "topology update", [&] { publish_topology(next, stream); });
+    nixl::mutate_transport_or_abort(nixl_context->world_rank, "topology update", [&] {
+        // Before the comm stream waits for the publish: mask the ranks that leave and unmask the ranks that join
+        for (int wr = 0; wr < max_num_ranks; ++ wr)
+            if (wr != nixl_context->world_rank and is_committed_active(wr) != is_next_active(wr))
+                write_mask(wr, is_committed_active(wr), stream);
+        publish_topology(next, stream);
+    });
 }
 
 topology::EPTopology buffer::make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const {
@@ -257,13 +287,16 @@ const topology::EPTopology* buffer::get_topology_ptr() const {
     return static_cast<const topology::EPTopology*>(topology_tensor.data_ptr());
 }
 
+bool buffer::is_committed_active(int world_rank) const {
+    const int slot = committed_rank_maps[world_rank];
+    return slot >= 0 and topology_host.is_active(slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks);
+}
+
 std::vector<int> buffer::get_active_ranks() const {
     std::vector<int> active;
-    for (int wr = 0; wr < max_num_ranks; ++ wr) {
-        const int slot = committed_rank_maps[wr];
-        if (slot >= 0 and topology_host.is_active(slot / max_num_scaleup_ranks, slot % max_num_scaleup_ranks))
+    for (int wr = 0; wr < max_num_ranks; ++ wr)
+        if (is_committed_active(wr))
             active.push_back(wr);
-    }
     return active;
 }
 
@@ -323,6 +356,71 @@ void buffer::connect_ranks(const std::vector<int>& world_ranks, const std::vecto
 
 std::vector<int> buffer::get_connected_ranks() const {
     return nixl_context->get_connected_ranks();
+}
+
+void buffer::write_mask(int world_rank, bool mask, const at::cuda::CUDAStream& stream) const {
+    // A 4-byte copy stores exactly 0 or 1 (a byte memset would store 0x01010101)
+    static constexpr int kValues[2] = {0, 1};
+    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(layout::WorkspaceLayout(workspace).get_mask_ptr(world_rank), &kValues[mask ? 1 : 0],
+                                       sizeof(int), cudaMemcpyHostToDevice, stream));
+}
+
+void buffer::update_mask_buffer(int rank, bool mask) {
+    EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
+                   "`update_mask_buffer` inside a CUDA-graph capture: update the mask between replays");
+    const int self = nixl_context->world_rank;
+    if (rank < 0 or rank >= max_num_ranks)
+        EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: cannot update the mask of rank %d, outside the declared maximum world of %d ranks",
+                                            self, rank, max_num_ranks));
+    if (mask and rank == self)
+        EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: cannot mask this rank", self));
+    const bool active = is_committed_active(rank);
+    if (not mask and not active and rank != self)
+        EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: cannot unmask rank %d, which is not active: every inactive rank stays "
+                                            "masked (`set_active_ranks` unmasks the ranks it activates)", self, rank));
+    if (mask and active and topology_host.mode == topology::kModeHybrid)
+        EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: cannot mask active rank %d in hybrid mode: hybrid kernels do not use the mask",
+                                            self, rank));
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    write_mask(rank, mask, stream);
+    stream_wait(comm_stream, stream);
+}
+
+void buffer::query_mask_buffer(const torch::Tensor& mask_status) const {
+    EP_HOST_ASSERT(mask_status.is_cuda() and mask_status.get_device() == topology_tensor.get_device() and
+                   mask_status.scalar_type() == torch::kInt and mask_status.is_contiguous() and
+                   mask_status.numel() == max_num_ranks and
+                   "`query_mask_buffer` needs a contiguous int32 tensor on the buffer's device, one entry per world rank");
+    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(mask_status.data_ptr(), layout::WorkspaceLayout(workspace).get_mask_ptr(0),
+                                       max_num_ranks * sizeof(int), cudaMemcpyDeviceToDevice,
+                                       at::cuda::getCurrentCUDAStream()));
+}
+
+void buffer::clean_mask_buffer() {
+    EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
+                   "`clean_mask_buffer` inside a CUDA-graph capture: clean between replays, with every rank quiet");
+    if (topology_host.mode == topology::kModeHybrid)
+        EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: cannot clean the mask in hybrid mode: hybrid kernels do not use the mask",
+                                            nixl_context->world_rank));
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    stream_wait(stream, comm_stream);
+
+    // The pair words a connection restarts, and the words a late direct-mode writer can leave nonzero
+    const auto wl = layout::WorkspaceLayout(workspace);
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_signal_ptr(0), 0, max_num_ranks * sizeof(int64_t), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_expected_ptr(0), 0, max_num_ranks * sizeof(int64_t), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_dispatch_arrived_epoch_ptr(0), 0, max_num_ranks * sizeof(int64_t), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_dispatch_flags_ptr(0), 0, max_num_ranks * sizeof(int), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_scaleup_rank_expert_count_ptr<false>(), 0,
+                                       layout::WorkspaceLayout::kNumScaleupCountWords * sizeof(int64_t), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_zero_copy_count_ptr(0, 0), 0, layout::WorkspaceLayout::kNumZeroCopyCountBytes, stream));
+
+    std::vector<int> mask(max_num_ranks);
+    for (int wr = 0; wr < max_num_ranks; ++ wr)
+        mask[wr] = wr != nixl_context->world_rank and not is_committed_active(wr);
+    CUDA_RUNTIME_CHECK(cudaMemcpyAsync(wl.get_mask_ptr(0), mask.data(), max_num_ranks * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+    stream_wait(comm_stream, stream);
 }
 
 std::tuple<torch::Tensor, std::vector<std::string>> buffer::read_profile() const {
@@ -1134,6 +1232,9 @@ void register_apis(pybind11::module_& m) {
         .def("get_local_peer_info", &buffer::get_local_peer_info)
         .def("connect_ranks", &buffer::connect_ranks)
         .def("get_connected_ranks", &buffer::get_connected_ranks)
+        .def("update_mask_buffer", &buffer::update_mask_buffer)
+        .def("query_mask_buffer", &buffer::query_mask_buffer)
+        .def("clean_mask_buffer", &buffer::clean_mask_buffer)
         .def("read_profile", &buffer::read_profile)
         .def("barrier", &buffer::barrier)
         .def("dispatch", &buffer::dispatch)

@@ -654,6 +654,8 @@ class ElasticBuffer:
         """Validate and activate connected ranks forming a product of domains and positions; the mode follows the new world.
 
         Call after draining the old world and completing a host rendezvous.
+        The fault mask masks the ranks that leave and unmasks the ranks that join; entering hybrid mode while a rank
+        that stays active is masked raises.
         """
         self._update_topology(active_ranks=active_ranks)
 
@@ -665,6 +667,35 @@ class ElasticBuffer:
     def get_active_ranks(self) -> List[int]:
         """The world ranks of the committed active ranks, sorted."""
         return list(self.runtime.get_active_ranks())
+
+    def update_mask_buffer(self, rank_to_mask: int, mask: bool = False) -> None:
+        """
+        Mask or unmask a rank in this rank's fault mask, on the current stream and outside capture.
+
+        Arguments:
+            rank_to_mask: the world rank to mask or unmask.
+            mask: if True, masks the rank, otherwise unmasks it. This rank cannot be masked, an inactive rank cannot
+                be unmasked, and an active rank cannot be masked in hybrid mode.
+        """
+        self.runtime.update_mask_buffer(rank_to_mask, mask)
+
+    def query_mask_buffer(self, mask_status: torch.Tensor) -> None:
+        """
+        Copy this rank's fault mask into `mask_status` on the current stream; the copy can be captured.
+
+        Arguments:
+            mask_status: `[max_num_scaleout_ranks * max_num_scaleup_ranks]` with `torch.int` on this buffer's device,
+                the mask status of each world rank: `1` means masked and `0` unmasked. Every inactive rank is masked.
+        """
+        self.runtime.query_mask_buffer(mask_status)
+
+    def clean_mask_buffer(self) -> None:
+        """Unmask the active ranks, mask the others and reset the per-peer counters, on the current stream.
+
+        Direct mode only, outside capture: every live rank calls it while all ranks are quiet (no dispatch, combine or
+        barrier running or queued), then they rendezvous on the host before the next call.
+        """
+        self.runtime.clean_mask_buffer()
 
     def _get_mode(self) -> str:
         """The committed communication mode."""
