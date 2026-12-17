@@ -268,6 +268,10 @@ class ElasticBuffer:
     any peer departs. The update and destruction methods do not establish that completion boundary.
     Invalid inputs and mapping refusals before peer retirement preserve active views; failures after retirement or view activation are fatal.
 
+    Fault tolerance in direct mode: each rank keeps a local fault mask of world ranks. Dispatch, combine and `barrier`
+    neither send to nor wait for a masked rank, and a peer wait that times out masks that peer instead of trapping.
+    Read the mask with `query_mask_buffer`; `clean_mask_buffer` resets it during recovery.
+
     World ranks and public expert IDs index the declared maximum world. Internal source metadata and the
     kernels' `rank_idx` still index the committed extent: `scaleout_rank_idx * num_scaleup_ranks + scaleup_rank_idx`.
     """
@@ -466,6 +470,7 @@ class ElasticBuffer:
     ) -> None:
         """
         Drain outstanding transport operations and barrier across the active ranks, optionally synchronizing the CPU.
+        In direct mode, masked ranks are skipped and a peer that times out is masked instead of trapping.
 
         Arguments:
             use_comm_stream: whether to use the communication stream (otherwise uses the current compute stream).
@@ -602,6 +607,7 @@ class ElasticBuffer:
         """
         Exclude departing peers and retire their connections outside capture, after draining the old world and a host rendezvous.
         Every retained group member must retire each departing rank; departing ranks must retire all their peers.
+        A failed rank that every survivor has masked takes no part: the survivors drain without it (`barrier` skips it).
         Complete retirement across the group before the next connection round.
         An active caller's remaining ranks must form a product of domains and positions; the mode follows that world.
         An inactive caller only retires connections, preserving its membership descriptor. An empty list does nothing.

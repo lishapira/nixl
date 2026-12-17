@@ -17,6 +17,7 @@ namespace nixl::runtime::ep::elastic::adaptive {
 
 // Combine on a fixed grid; `EPTopology` supplies the rank decomposition.
 // Elastic on the NIXL transport: masked positions have no linked list and get no tails, masked domains are not sent to (see `topology.cuh`)
+// Direct mode sends nothing to peers in the fault mask, and a peer wait that times out masks its peer (`comm::peer_wait`)
 template <bool kUseExpandedLayout, bool kAllowMultipleReduction, bool kDirectOnly,
           int kNumLaunchSMs,
           int kNumChannelsPerSM,
@@ -187,7 +188,7 @@ adaptive_combine_impl(nv_bfloat16* x,
 
         comm::AcquiredReadyMask<kNumMaxScaleupRanks> acquired_ready;
         const auto acquire_ready = [&](int pos) {
-            comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
+            return comm::peer_ready_acquire_rt<kNumTimeoutCycles, comm::kDirectCombineTag, kNumMaxScaleupRanks>(
                 acquired_ready, workspace_layout, topo, pos, separate_buffer);
         };
 
@@ -236,8 +237,10 @@ adaptive_combine_impl(nv_bfloat16* x,
                 __syncwarp();
             }
 
-            // Every lane acquires before any arm can issue the row's remote TMA stores.
-            acquire_ready(position_of(src_rank_idx));
+            // Every lane acquires before any arm can issue the row's remote TMA stores; a source masked for any lane
+            // gets no rows from this warp.
+            if (not ptx::all(acquire_ready(position_of(src_rank_idx))))
+                return;
 
             // 3 cases:
             //  - no expand + no reduce, or expand + no reduce
