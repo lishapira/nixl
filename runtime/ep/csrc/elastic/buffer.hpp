@@ -81,6 +81,13 @@ public:
 
     void barrier(bool use_comm_stream, bool with_cpu_sync) const;
 
+    // ---- Fault ----
+    // This rank's fault bit: a 0-d int32 CUDA tensor at a fixed address, valid until `destroy()`.
+    torch::Tensor get_fault_flag() const;
+
+    // Direct mode, outside capture, at a quiet point: zero the bit and the counters and signals a faulty step leaves.
+    void clear_fault();
+
     torch::cuda::CUDAStream stream_control_prologue(const std::optional<EventHandle>& previous_event,
                                                     bool allocate_on_comm_stream,
                                                     c10::cuda::OptionalCUDAStreamGuard& stream_guard) const;
@@ -194,6 +201,9 @@ private:
     topology::EPTopology make_topology(int mode, uint32_t scaleout_mask, const topology::ScaleupMask& scaleup_mask) const;
 
     void publish_topology(const topology::EPTopology& next, const at::cuda::CUDAStream& stream);
+
+    // Zero this rank's words of the pair with `world_rank`: the signal, the expectation and the dispatch-arrived marker.
+    void reset_pair_words(int world_rank, const at::cuda::CUDAStream& stream) const;
 
     // The committed topology descriptor of an active rank: `dispatch` / `combine` refuse a rank outside the committed world
     const topology::EPTopology& active_rank_topology() const;

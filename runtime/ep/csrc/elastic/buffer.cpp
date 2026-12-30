@@ -309,16 +309,20 @@ void buffer::connect_ranks(const std::vector<int>& world_ranks, const std::vecto
     // A connected pair counts its barriers from zero on both sides (the peer runs this for us too): zero our words for
     // the world rank now, before our hello goes out, since the peer can write to us only once it has our hello and committed
     const auto stream = at::cuda::getStreamFromPool();
-    const auto wl = layout::WorkspaceLayout(workspace);
     for (const int wr: world_ranks) {
         if (nixl_context->is_connected(wr))
             EP_HOST_UNREACHABLE(absl::StrFormat("Rank %d: world rank %d is this rank or already connected", nixl_context->world_rank, wr));
-        CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_signal_ptr(wr), 0, sizeof(int64_t), stream));
-        CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_expected_ptr(wr), 0, sizeof(int64_t), stream));
-        CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_dispatch_arrived_epoch_ptr(wr), 0, sizeof(int64_t), stream));
+        reset_pair_words(wr, stream);
     }
     CUDA_RUNTIME_CHECK(cudaStreamSynchronize(stream));
     nixl_context->connect_ranks(world_ranks, remote_agent_names, infos, world_to_slot, remote_metadata, connection_id, remote_connection_ids);
+}
+
+void buffer::reset_pair_words(int world_rank, const at::cuda::CUDAStream& stream) const {
+    const auto wl = layout::WorkspaceLayout(workspace);
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_signal_ptr(world_rank), 0, sizeof(int64_t), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_peer_barrier_expected_ptr(world_rank), 0, sizeof(int64_t), stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_dispatch_arrived_epoch_ptr(world_rank), 0, sizeof(int64_t), stream));
 }
 
 std::vector<int> buffer::get_connected_ranks() const {
@@ -359,6 +363,31 @@ void buffer::barrier(bool use_comm_stream, bool with_cpu_sync) const {
     // Compute stream should also wait for the barrier
     if (use_comm_stream)
         stream_wait(compute_stream, comm_stream);
+}
+
+torch::Tensor buffer::get_fault_flag() const {
+    EP_HOST_ASSERT(not destroyed and "`get_fault_flag` after buffer destruction: create a new buffer");
+    return torch::from_blob(layout::WorkspaceLayout(workspace).get_fault_flag_ptr(), c10::IntArrayRef{},
+                            torch::TensorOptions().dtype(torch::kInt).device(topology_tensor.device()));
+}
+
+void buffer::clear_fault() {
+    EP_HOST_ASSERT(not destroyed and "`clear_fault` after buffer destruction: create a new buffer");
+    EP_HOST_ASSERT(c10::cuda::currentStreamCaptureStatusMayInitCtx() == c10::cuda::CaptureStatus::None and
+                   "`clear_fault` inside a CUDA-graph capture: reset at the quiet point after the faulty step");
+    EP_HOST_ASSERT(topology_host.mode == topology::kModeDirect and "`clear_fault` supports direct mode only");
+    // The kernels zero their other control words before they end; the votes are written before they are read.
+    const auto stream = at::cuda::getStreamFromPool();
+    const auto wl = layout::WorkspaceLayout(workspace);
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_fault_flag_ptr(), 0, sizeof(int), stream));
+    for (const int wr: get_active_ranks())
+        if (wr != nixl_context->world_rank)
+            reset_pair_words(wr, stream);
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(workspace, 0, layout::WorkspaceLayout::kNumHostBytes, stream));
+    CUDA_RUNTIME_CHECK(cudaMemsetAsync(wl.get_zero_copy_count_ptr(0, 0), 0,
+                                       layout::WorkspaceLayout::kNumZeroCopyCountBytes +
+                                       layout::WorkspaceLayout::kNumZeroCopyBaseBytes, stream));
+    CUDA_RUNTIME_CHECK(cudaStreamSynchronize(stream));
 }
 
 torch::cuda::CUDAStream buffer::stream_control_prologue(const std::optional<EventHandle>& previous_event,
@@ -1136,6 +1165,8 @@ void register_apis(pybind11::module_& m) {
         .def("get_connected_ranks", &buffer::get_connected_ranks)
         .def("read_profile", &buffer::read_profile)
         .def("barrier", &buffer::barrier)
+        .def("get_fault_flag", &buffer::get_fault_flag)
+        .def("clear_fault", &buffer::clear_fault)
         .def("dispatch", &buffer::dispatch)
         .def("combine", &buffer::combine);
     m.def("calculate_elastic_buffer_size", &buffer::calculate_buffer_size);

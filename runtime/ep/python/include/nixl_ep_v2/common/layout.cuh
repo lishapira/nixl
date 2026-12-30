@@ -55,12 +55,17 @@ struct WorkspaceLayout {
     static constexpr int64_t kNumZeroCopyCountBytes = static_cast<int64_t>(topology::kNumMaxScaleupRanksCap) *
                                                     topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
     static constexpr int64_t kNumZeroCopyBaseBytes = topology::kNumMaxScaleupRanksCap * sizeof(int64_t);
+    // The fault bit follows the last section, alone in its line.
+    static constexpr int64_t kNumFaultFlagBytes = 128;
+    static constexpr int64_t kNumFaultFlagOffset = math::constexpr_align<int64_t>(
+        kNumHostBytes + kNumScaleupAtomicCounterBytes +
+        kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
+        kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
+        kNumDispatchFlagsBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes + kNumPeerBarrierRowBytes,
+        kNumFaultFlagBytes);
 
     static int64_t get_num_bytes() {
-        return kNumHostBytes + kNumScaleupAtomicCounterBytes +
-               kNumScaleoutRankCountBytes + kNumScaleoutExpertCountBytes + kNumChannelScaleupTailBytes +
-               kNumPeerBarrierBytes + 2 * kNumReadyAtomicBytes + kNumProfileTailBytes + kNumTakeCounterBytes +
-               kNumDispatchFlagsBytes + kNumZeroCopyCountBytes + kNumZeroCopyBaseBytes + kNumPeerBarrierRowBytes;
+        return kNumFaultFlagOffset + kNumFaultFlagBytes;
     }
 
     __forceinline__ __device__ __host__ int64_t* get_notify_reduction_workspace_ptr() const {
@@ -166,6 +171,11 @@ struct WorkspaceLayout {
     // Local next epoch covered by this peer's last direct dispatch ARRIVED; zero before its first dispatch.
     __forceinline__ __device__ __host__ int64_t* get_dispatch_arrived_epoch_ptr(int world_rank) const {
         return math::advance_ptr<int64_t>(get_zero_copy_base_ptr(0), kNumZeroCopyBaseBytes) + world_rank;
+    }
+
+    // Set only by this rank's kernels, cleared only by `clear_fault`; zero at creation.
+    __forceinline__ __device__ __host__ int* get_fault_flag_ptr() const {
+        return math::advance_ptr<int>(workspace, kNumFaultFlagOffset);
     }
 };
 

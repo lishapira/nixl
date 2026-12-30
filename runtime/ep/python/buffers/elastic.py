@@ -473,6 +473,23 @@ class ElasticBuffer:
         """
         self.runtime.barrier(use_comm_stream, with_cpu_sync)
 
+    def get_fault_flag(self) -> torch.Tensor:
+        """
+        This rank's fault bit as a 0-d int32 CUDA tensor; 0 means no fault.
+        Its address is fixed until `destroy()`, so captured graphs can read it. Read it like an output, on a stream
+        ordered after the step's last call.
+        """
+        return self.runtime.get_fault_flag()
+
+    def clear_fault(self) -> None:
+        """
+        Zero the fault bit and the counters and signals that a faulty step leaves behind; disconnects stay.
+        Direct mode only, outside capture. Call it after every survivor's device synchronization and a host
+        rendezvous, and rendezvous again before the next call. It resets the words of the active peers only:
+        a connected peer of the faulty step stays active through the reset, or is disconnected first.
+        """
+        self.runtime.clear_fault()
+
     @staticmethod
     def capture() -> EventHandle:
         """Capture a CUDA event on the current stream."""
