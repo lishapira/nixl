@@ -34,7 +34,7 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                              const topology::EPTopology* topology_ptr,
                              const int num_max_tokens_per_rank) {
     // Topology
-    const auto topo = topology::load(topology_ptr);
+    auto topo = topology::load(topology_ptr);
 #if defined(EP_ADAPTIVE_PROFILE) && EP_ADAPTIVE_PROFILE
     const auto profile_workspace = nixl::load_context(topo.transport).local_base;
 #endif
@@ -144,6 +144,15 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
     cudaGridDependencySynchronize();
     EP_PROFILE_STAMP(profile_workspace, CombineReduceReady);
 
+    // With the fault bit set no received row is read: every source counts as inactive, also for the token preprocessed
+    // above, so the valid masks are empty; with no bias either, the loop writes zeros
+    // NOTES: through the local topology copy, as selecting the mask in the loop spills registers (the loop is at its cap)
+    const bool is_faulty = *layout::WorkspaceLayout(nixl::load_context(topo.transport).local_base).get_fault_flag_ptr() != 0;
+    if (is_faulty) {
+        topo.scaleout_mask = 0;
+        token_indices = {-1, 0u};
+    }
+
     int64_t* ready_atomic_buff = nullptr;
     if (use_incremental_combine) {
         const auto ctx = nixl::load_context(topo.transport);
@@ -208,9 +217,9 @@ combine_reduce_epilogue_impl(nv_bfloat16* combined_x,
                         ptx::tma_store_wait();
                         __syncwarp();
                     },
-                    bias_0 == nullptr ? nullptr :
+                    bias_0 == nullptr or is_faulty ? nullptr :
                         static_cast<combine_vec_t*>(bias_0_buffer.get_token_buffer(token_idx).get_base_ptr()) + vec_offset,
-                    bias_1 == nullptr ? nullptr :
+                    bias_1 == nullptr or is_faulty ? nullptr :
                         static_cast<combine_vec_t*>(bias_1_buffer.get_token_buffer(token_idx).get_base_ptr()) + vec_offset);
             };
             if (not use_chunking)

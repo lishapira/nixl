@@ -73,6 +73,34 @@ dispatch_copy_epilogue_impl(void* buffer, void* workspace,
     // NOTES: PDL is used, please do not use `__ldg`
     cudaGridDependencySynchronize();
     EP_PROFILE_STAMP(workspace, DispatchCopyReady);
+
+    // With the fault bit set no received row is read: the device counts say no tokens, and with CPU sync every row
+    // the host counted selects no expert and has this rank's token 0 and slot 0 as source, so combine keeps it local
+    // NOTES: before the zero-copy return, as zero-copy outputs are views of the slot
+    if (*layout::WorkspaceLayout(workspace).get_fault_flag_ptr() != 0) {
+        if (global_warp_idx == 0) {
+            for (int i = lane_idx; i <= kNumMaxScaleupRanks; i += 32)
+                psum_num_recv_tokens_per_scaleup_rank[i] = 0;
+            for (int i = lane_idx; i < kNumExpertsPerRank; i += 32)
+                psum_num_recv_tokens_per_expert[i] = 0, num_unaligned_recv_tokens_per_expert[i] = 0;
+        }
+
+        constexpr int kMetadataStride = 2 + kNumTopk;
+        for (int i = global_warp_idx; i < num_recv_tokens; i += kNumWarps * kNumSMs) {
+            if (not kDoExpand and lane_idx < kNumTopk) {
+                recv_topk_idx[i * kNumTopk + lane_idx] = -1;
+                if (recv_topk_weights != nullptr)
+                    recv_topk_weights[i * kNumTopk + lane_idx] = 0.0f;
+            }
+            if (lane_idx == 0) {
+                recv_src_metadata[i * kMetadataStride + 0] = rank_idx * num_max_tokens_per_rank;
+                recv_src_metadata[i * kMetadataStride + 1] = 0;
+            }
+            if (kDoExpand and lane_idx < kNumTopk)
+                recv_src_metadata[i * kMetadataStride + 2 + lane_idx] = -1;
+        }
+        return;
+    }
     if (zero_copy_enabled != nullptr and *zero_copy_enabled) {
         return;
     }
